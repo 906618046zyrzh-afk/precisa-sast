@@ -6,6 +6,7 @@ import sys
 
 from precisa.analyzer import ProjectAnalyzer
 from precisa.custom_rules import load_custom_rules
+from precisa.daemon import SecuritySentinel, init_ci
 from precisa.sarif import to_sarif
 
 
@@ -88,6 +89,33 @@ def cmd_scan(args):
     return 1 if res["findings"] else 0
 
 
+def cmd_watch(args):
+    sentinel = SecuritySentinel(
+        target_path=args.path,
+        report_dir=args.report_dir,
+        interval=args.interval,
+        audit=args.audit,
+        rules_path=args.rules,
+        webhook_url=args.webhook,
+    )
+    sentinel.run(max_cycles=args.max_cycles)
+    return 0
+
+
+def cmd_init_ci(args):
+    created = init_ci(
+        args.path,
+        install_hook=not args.no_hook,
+        install_github_actions=not args.no_github,
+    )
+    if not created:
+        print("No CI/hook files created (check whether .git/hooks exists).")
+        return 1
+    for p in created:
+        print("Installed: %s" % p)
+    return 0
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="precisa", description="Precisa: Proof-driven Python SAST scanner")
     sub = ap.add_subparsers(dest="cmd")
@@ -104,6 +132,22 @@ def build_parser():
                         help="Optional path to custom declarative JSON rules file")
     p_scan.add_argument("--out", default=None, help="Write output to file instead of stdout")
     p_scan.set_defaults(func=cmd_scan)
+
+    p_watch = sub.add_parser("watch", help="Continuous file-watching security sentinel with differential alerts")
+    p_watch.add_argument("path", help="Target repository directory to watch")
+    p_watch.add_argument("--report-dir", default="precisa_reports", help="Directory for SARIF & baseline state")
+    p_watch.add_argument("--interval", type=float, default=5.0, help="Polling interval in seconds")
+    p_watch.add_argument("--audit", action="store_true")
+    p_watch.add_argument("--rules", default=None)
+    p_watch.add_argument("--webhook", default=None, help="Webhook URL (Feishu/DingTalk/Slack/Discord)")
+    p_watch.add_argument("--max-cycles", type=int, default=None)
+    p_watch.set_defaults(func=cmd_watch)
+
+    p_ci = sub.add_parser("init-ci", help="One-click install Git pre-commit hook & GitHub Actions SARIF workflow")
+    p_ci.add_argument("path", nargs="?", default=".", help="Target Git repository path")
+    p_ci.add_argument("--no-hook", action="store_true", help="Skip .git/hooks/pre-commit")
+    p_ci.add_argument("--no-github", action="store_true", help="Skip .github/workflows/precisa-sast.yml")
+    p_ci.set_defaults(func=cmd_init_ci)
 
     return ap
 

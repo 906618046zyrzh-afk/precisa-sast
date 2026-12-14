@@ -5,6 +5,7 @@ import unittest
 
 from precisa.analyzer import ProjectAnalyzer
 from precisa.cli import main as cli_main
+from precisa.daemon import SecuritySentinel, init_ci
 
 
 class TestPrecisaEngine(unittest.TestCase):
@@ -137,6 +138,37 @@ class TestPrecisaEngine(unittest.TestCase):
             self.assertEqual(len(results), 1)
             self.assertEqual(results[0]["ruleId"], "CUSTOM-LDAP")
             self.assertTrue(len(results[0]["codeFlows"][0]["threadFlows"][0]["locations"]) >= 2)
+
+    def test_watch_differential_sentinel_and_init_ci(self):
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, ".git", "hooks"))
+            app_py = os.path.join(td, "app.py")
+            with open(app_py, "w", encoding="utf-8") as f:
+                f.write("from flask import request\ndef ok():\n    return str(int(request.args['id']))\n")
+
+            rep_dir = os.path.join(td, "reports")
+            sentinel = SecuritySentinel(td, report_dir=rep_dir, interval=0.0)
+            r1 = sentinel.scan_if_changed(force=True)
+            self.assertEqual(r1["total"], 0)
+            self.assertEqual(r1["new"], 0)
+            self.assertTrue(os.path.exists(os.path.join(rep_dir, "latest.sarif")))
+
+            # Unchanged -> returns None (no redundant scan)
+            self.assertIsNone(sentinel.scan_if_changed(force=False))
+
+            # Introduce a real vulnerability -> differential alert fires ONLY on the newly introduced finding
+            with open(app_py, "w", encoding="utf-8") as f:
+                f.write("import os\nfrom flask import request\ndef bad():\n    os.system('ping ' + request.args['h'])\n")
+            r2 = sentinel.scan_if_changed(force=True)
+            self.assertEqual(r2["total"], 1)
+            self.assertEqual(r2["new"], 1)
+            self.assertEqual(len(sentinel.alerts_sent), 1)
+
+            # One-click CI & pre-commit hook installation
+            created = init_ci(td)
+            self.assertEqual(len(created), 2)
+            self.assertTrue(os.path.exists(os.path.join(td, ".git", "hooks", "pre-commit")))
+            self.assertTrue(os.path.exists(os.path.join(td, ".github", "workflows", "precisa-sast.yml")))
 
 
 if __name__ == "__main__":
