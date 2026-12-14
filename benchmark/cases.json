@@ -1,0 +1,450 @@
+[
+  {
+    "id": "tp_01_sqli_fstring",
+    "file": "cases/tp_01_sqli_fstring.py",
+    "vulnerable": true,
+    "rule": "PY-SQLI",
+    "description": "Flask request arg interpolated via f-string into sqlite3 cursor.execute"
+  },
+  {
+    "id": "tp_02_sqli_percent",
+    "file": "cases/tp_02_sqli_percent.py",
+    "vulnerable": true,
+    "rule": "PY-SQLI",
+    "description": "Django GET parameter formatted with % operator into SQL cursor.execute"
+  },
+  {
+    "id": "tp_03_sqli_interproc_format",
+    "file": "cases/tp_03_sqli_interproc_format.py",
+    "vulnerable": true,
+    "rule": "PY-SQLI",
+    "description": "Interprocedural helper building SQL query with .format() from Flask request arg"
+  },
+  {
+    "id": "tp_04_sqli_sqlalchemy_text",
+    "file": "cases/tp_04_sqli_sqlalchemy_text.py",
+    "vulnerable": true,
+    "rule": "PY-SQLI",
+    "description": "FastAPI query param interpolated via f-string into sqlalchemy.text()"
+  },
+  {
+    "id": "tp_05_cmdi_os_system",
+    "file": "cases/tp_05_cmdi_os_system.py",
+    "vulnerable": true,
+    "rule": "PY-CMDI",
+    "description": "Flask request arg concatenated into os.system command string"
+  },
+  {
+    "id": "tp_06_cmdi_subprocess_run_shell",
+    "file": "cases/tp_06_cmdi_subprocess_run_shell.py",
+    "vulnerable": true,
+    "rule": "PY-CMDI",
+    "description": "Flask form input interpolated into subprocess.run with shell=True"
+  },
+  {
+    "id": "tp_07_cmdi_os_popen_argv",
+    "file": "cases/tp_07_cmdi_os_popen_argv.py",
+    "vulnerable": true,
+    "rule": "PY-CMDI",
+    "description": "Command string from sys.argv[1] passed directly to os.popen"
+  },
+  {
+    "id": "tp_08_cmdi_interproc_popen",
+    "file": "cases/tp_08_cmdi_interproc_popen.py",
+    "vulnerable": true,
+    "rule": "PY-CMDI",
+    "description": "Interprocedural wrapper passing Flask request.args['ip'] to subprocess.Popen(..., shell=True)"
+  },
+  {
+    "id": "tp_09_codei_eval",
+    "file": "cases/tp_09_codei_eval.py",
+    "vulnerable": true,
+    "rule": "PY-CODEI",
+    "description": "Flask request arg passed directly to eval()"
+  },
+  {
+    "id": "tp_10_codei_exec_input",
+    "file": "cases/tp_10_codei_exec_input.py",
+    "vulnerable": true,
+    "rule": "PY-CODEI",
+    "description": "Untrusted stdin from input() passed directly to exec()"
+  },
+  {
+    "id": "tp_11_codei_interproc_eval",
+    "file": "cases/tp_11_codei_interproc_eval.py",
+    "vulnerable": true,
+    "rule": "PY-CODEI",
+    "description": "Interprocedural helper evaluating Flask request.json['formula']"
+  },
+  {
+    "id": "tp_12_codei_builtins_eval_fstring",
+    "file": "cases/tp_12_codei_builtins_eval_fstring.py",
+    "vulnerable": true,
+    "rule": "PY-CODEI",
+    "description": "Flask request arg interpolated via f-string into builtins.eval()"
+  },
+  {
+    "id": "tp_13_deser_pickle",
+    "file": "cases/tp_13_deser_pickle.py",
+    "vulnerable": true,
+    "rule": "PY-DESER",
+    "description": "Raw Flask request.data deserialized with pickle.loads()"
+  },
+  {
+    "id": "tp_14_deser_yaml_no_loader",
+    "file": "cases/tp_14_deser_yaml_no_loader.py",
+    "vulnerable": true,
+    "rule": "PY-DESER",
+    "description": "Flask request.data passed to yaml.load() without SafeLoader"
+  },
+  {
+    "id": "tp_15_deser_yaml_unsafe_loader",
+    "file": "cases/tp_15_deser_yaml_unsafe_loader.py",
+    "vulnerable": true,
+    "rule": "PY-DESER",
+    "description": "Flask request.data passed to yaml.load() with unsafe yaml.Loader"
+  },
+  {
+    "id": "tp_16_deser_dill_b64",
+    "file": "cases/tp_16_deser_dill_b64.py",
+    "vulnerable": true,
+    "rule": "PY-DESER",
+    "description": "Base64-decoded Flask form input deserialized with dill.loads()"
+  },
+  {
+    "id": "tp_17_path_open_concat",
+    "file": "cases/tp_17_path_open_concat.py",
+    "vulnerable": true,
+    "rule": "PY-PATH",
+    "description": "Flask request arg concatenated directly into open() path"
+  },
+  {
+    "id": "tp_18_path_send_file",
+    "file": "cases/tp_18_path_send_file.py",
+    "vulnerable": true,
+    "rule": "PY-PATH",
+    "description": "Flask request arg joined with UPLOAD_DIR and passed to flask.send_file()"
+  },
+  {
+    "id": "tp_19_path_pathlib_read_text",
+    "file": "cases/tp_19_path_pathlib_read_text.py",
+    "vulnerable": true,
+    "rule": "PY-PATH",
+    "description": "FastAPI query param passed to pathlib.Path().read_text()"
+  },
+  {
+    "id": "tp_20_path_shutil_rmtree",
+    "file": "cases/tp_20_path_shutil_rmtree.py",
+    "vulnerable": true,
+    "rule": "PY-PATH",
+    "description": "Flask form parameter concatenated into shutil.rmtree() path"
+  },
+  {
+    "id": "tp_21_ssrf_requests_get",
+    "file": "cases/tp_21_ssrf_requests_get.py",
+    "vulnerable": true,
+    "rule": "PY-SSRF",
+    "description": "Flask request arg passed directly to requests.get()"
+  },
+  {
+    "id": "tp_22_ssrf_urlopen",
+    "file": "cases/tp_22_ssrf_urlopen.py",
+    "vulnerable": true,
+    "rule": "PY-SSRF",
+    "description": "Flask form target passed directly to urllib.request.urlopen()"
+  },
+  {
+    "id": "tp_23_ssrf_httpx_fstring",
+    "file": "cases/tp_23_ssrf_httpx_fstring.py",
+    "vulnerable": true,
+    "rule": "PY-SSRF",
+    "description": "Flask request host interpolated into httpx.post() URL"
+  },
+  {
+    "id": "tp_24_ssrf_interproc_requests",
+    "file": "cases/tp_24_ssrf_interproc_requests.py",
+    "vulnerable": true,
+    "rule": "PY-SSRF",
+    "description": "Interprocedural fetch_url() passing Flask request.args['u'] to requests.get()"
+  },
+  {
+    "id": "tp_25_ssti_render_template_string",
+    "file": "cases/tp_25_ssti_render_template_string.py",
+    "vulnerable": true,
+    "rule": "PY-SSTI",
+    "description": "Flask request arg concatenated into flask.render_template_string()"
+  },
+  {
+    "id": "tp_26_ssti_jinja2_template",
+    "file": "cases/tp_26_ssti_jinja2_template.py",
+    "vulnerable": true,
+    "rule": "PY-SSTI",
+    "description": "Flask form input passed as source to jinja2.Template().render()"
+  },
+  {
+    "id": "tp_27_ssti_env_from_string",
+    "file": "cases/tp_27_ssti_env_from_string.py",
+    "vulnerable": true,
+    "rule": "PY-SSTI",
+    "description": "Flask request arg interpolated via f-string into jinja2 Environment.from_string()"
+  },
+  {
+    "id": "tp_28_ssti_interproc_builder",
+    "file": "cases/tp_28_ssti_interproc_builder.py",
+    "vulnerable": true,
+    "rule": "PY-SSTI",
+    "description": "Interprocedural template builder concatenating Flask request arg into render_template_string()"
+  },
+  {
+    "id": "tp_29_xss_flask_markup",
+    "file": "cases/tp_29_xss_flask_markup.py",
+    "vulnerable": true,
+    "rule": "PY-XSS",
+    "description": "Flask request arg interpolated into flask.Markup() HTML string"
+  },
+  {
+    "id": "tp_30_xss_django_mark_safe",
+    "file": "cases/tp_30_xss_django_mark_safe.py",
+    "vulnerable": true,
+    "rule": "PY-XSS",
+    "description": "Django GET parameter concatenated into django.utils.safestring.mark_safe()"
+  },
+  {
+    "id": "tp_31_xss_django_httpresponse",
+    "file": "cases/tp_31_xss_django_httpresponse.py",
+    "vulnerable": true,
+    "rule": "PY-XSS",
+    "description": "Django GET parameter interpolated into django.http.HttpResponse HTML"
+  },
+  {
+    "id": "tp_32_xss_interproc_html_helper",
+    "file": "cases/tp_32_xss_interproc_html_helper.py",
+    "vulnerable": true,
+    "rule": "PY-XSS",
+    "description": "Interprocedural HTML helper building unescaped markup returned via HttpResponse"
+  },
+  {
+    "id": "tn_01_sqli_parameterized",
+    "file": "cases/tn_01_sqli_parameterized.py",
+    "vulnerable": false,
+    "rule": "PY-SQLI",
+    "description": "Safe parameterized SQLite query using placeholder tuple"
+  },
+  {
+    "id": "tn_02_sqli_int_cast",
+    "file": "cases/tn_02_sqli_int_cast.py",
+    "vulnerable": false,
+    "rule": "PY-SQLI",
+    "description": "Request arg coerced with int() before SQL f-string interpolation"
+  },
+  {
+    "id": "tn_03_sqli_allowlist",
+    "file": "cases/tn_03_sqli_allowlist.py",
+    "vulnerable": false,
+    "rule": "PY-SQLI",
+    "description": "Strict allowlist guard on sort column before f-string SQL ORDER BY"
+  },
+  {
+    "id": "tn_04_sqli_regex_guard",
+    "file": "cases/tn_04_sqli_regex_guard.py",
+    "vulnerable": false,
+    "rule": "PY-SQLI",
+    "description": "Strict regex fullmatch guard with early ValueError before SQL execution"
+  },
+  {
+    "id": "tn_05_cmdi_list_args",
+    "file": "cases/tn_05_cmdi_list_args.py",
+    "vulnerable": false,
+    "rule": "PY-CMDI",
+    "description": "Safe subprocess.run with argument list and default shell=False"
+  },
+  {
+    "id": "tn_06_cmdi_popen_shell_false",
+    "file": "cases/tn_06_cmdi_popen_shell_false.py",
+    "vulnerable": false,
+    "rule": "PY-CMDI",
+    "description": "Safe subprocess.Popen with list arguments and explicit shell=False"
+  },
+  {
+    "id": "tn_07_cmdi_shlex_quote",
+    "file": "cases/tn_07_cmdi_shlex_quote.py",
+    "vulnerable": false,
+    "rule": "PY-CMDI",
+    "description": "User input sanitized with shlex.quote() before os.system()"
+  },
+  {
+    "id": "tn_08_cmdi_isalnum_guard",
+    "file": "cases/tn_08_cmdi_isalnum_guard.py",
+    "vulnerable": false,
+    "rule": "PY-CMDI",
+    "description": "Early return when host fails isalnum() validation before os.system()"
+  },
+  {
+    "id": "tn_09_codei_literal_eval",
+    "file": "cases/tn_09_codei_literal_eval.py",
+    "vulnerable": false,
+    "rule": "PY-CODEI",
+    "description": "Safe ast.literal_eval() used to parse literal Python structures"
+  },
+  {
+    "id": "tn_10_codei_constant_eval",
+    "file": "cases/tn_10_codei_constant_eval.py",
+    "vulnerable": false,
+    "rule": "PY-CODEI",
+    "description": "eval() called only on a constant string literal"
+  },
+  {
+    "id": "tn_11_codei_dead_branch",
+    "file": "cases/tn_11_codei_dead_branch.py",
+    "vulnerable": false,
+    "rule": "PY-CODEI",
+    "description": "eval() inside statically unreachable if False branch"
+  },
+  {
+    "id": "tn_12_codei_after_return",
+    "file": "cases/tn_12_codei_after_return.py",
+    "vulnerable": false,
+    "rule": "PY-CODEI",
+    "description": "Unreachable exec() placed after unconditional return statement"
+  },
+  {
+    "id": "tn_13_deser_json_loads",
+    "file": "cases/tn_13_deser_json_loads.py",
+    "vulnerable": false,
+    "rule": "PY-DESER",
+    "description": "Safe json.loads() used instead of pickle/yaml deserialization"
+  },
+  {
+    "id": "tn_14_deser_yaml_safe_load",
+    "file": "cases/tn_14_deser_yaml_safe_load.py",
+    "vulnerable": false,
+    "rule": "PY-DESER",
+    "description": "Safe yaml.safe_load() used on request body"
+  },
+  {
+    "id": "tn_15_deser_yaml_safeloader",
+    "file": "cases/tn_15_deser_yaml_safeloader.py",
+    "vulnerable": false,
+    "rule": "PY-DESER",
+    "description": "Safe yaml.load() explicitly passing Loader=yaml.SafeLoader"
+  },
+  {
+    "id": "tn_16_deser_constant_pickle",
+    "file": "cases/tn_16_deser_constant_pickle.py",
+    "vulnerable": false,
+    "rule": "PY-DESER",
+    "description": "pickle.loads() called on a constant bytes literal rather than user input"
+  },
+  {
+    "id": "tn_17_path_basename",
+    "file": "cases/tn_17_path_basename.py",
+    "vulnerable": false,
+    "rule": "PY-PATH",
+    "description": "Path traversal prevented with os.path.basename() before open()"
+  },
+  {
+    "id": "tn_18_path_secure_filename",
+    "file": "cases/tn_18_path_secure_filename.py",
+    "vulnerable": false,
+    "rule": "PY-PATH",
+    "description": "Filename sanitized with werkzeug.utils.secure_filename() before open()"
+  },
+  {
+    "id": "tn_19_path_realpath_prefix",
+    "file": "cases/tn_19_path_realpath_prefix.py",
+    "vulnerable": false,
+    "rule": "PY-PATH",
+    "description": "Canonical realpath checked with startswith('/data/') and abort(403) guard"
+  },
+  {
+    "id": "tn_20_path_cli_argv",
+    "file": "cases/tn_20_path_cli_argv.py",
+    "vulnerable": false,
+    "rule": "PY-PATH",
+    "description": "Local CLI utility opening file path supplied on sys.argv[1]"
+  },
+  {
+    "id": "tn_21_ssrf_fixed_prefix_quote",
+    "file": "cases/tn_21_ssrf_fixed_prefix_quote.py",
+    "vulnerable": false,
+    "rule": "PY-SSRF",
+    "description": "Fixed HTTPS API host prefix with urllib.parse.quote() on user path segment"
+  },
+  {
+    "id": "tn_22_ssrf_fixed_host_int",
+    "file": "cases/tn_22_ssrf_fixed_host_int.py",
+    "vulnerable": false,
+    "rule": "PY-SSRF",
+    "description": "Fixed HTTPS host f-string with integer-coerced ID segment"
+  },
+  {
+    "id": "tn_23_ssrf_allowlist",
+    "file": "cases/tn_23_ssrf_allowlist.py",
+    "vulnerable": false,
+    "rule": "PY-SSRF",
+    "description": "Strict URL allowlist guard before calling requests.get()"
+  },
+  {
+    "id": "tn_24_ssrf_constant_url_params",
+    "file": "cases/tn_24_ssrf_constant_url_params.py",
+    "vulnerable": false,
+    "rule": "PY-SSRF",
+    "description": "Constant target URL with user input passed solely in query params dict"
+  },
+  {
+    "id": "tn_25_ssti_render_template_file",
+    "file": "cases/tn_25_ssti_render_template_file.py",
+    "vulnerable": false,
+    "rule": "PY-SSTI",
+    "description": "Safe flask.render_template() with static template file and user data in context"
+  },
+  {
+    "id": "tn_26_ssti_constant_template_kwarg",
+    "file": "cases/tn_26_ssti_constant_template_kwarg.py",
+    "vulnerable": false,
+    "rule": "PY-SSTI",
+    "description": "Safe render_template_string() with constant template string and user data as context variable"
+  },
+  {
+    "id": "tn_27_ssti_jinja2_constant_tpl",
+    "file": "cases/tn_27_ssti_jinja2_constant_tpl.py",
+    "vulnerable": false,
+    "rule": "PY-SSTI",
+    "description": "Safe jinja2.Template() with constant template string and user input passed to render()"
+  },
+  {
+    "id": "tn_28_ssti_html_escape",
+    "file": "cases/tn_28_ssti_html_escape.py",
+    "vulnerable": false,
+    "rule": "PY-SSTI",
+    "description": "render_template_string() where user input is escaped with html.escape() (no template syntax or XSS)"
+  },
+  {
+    "id": "tn_29_xss_markup_html_escape",
+    "file": "cases/tn_29_xss_markup_html_escape.py",
+    "vulnerable": false,
+    "rule": "PY-XSS",
+    "description": "Markup() built from user input escaped via html.escape()"
+  },
+  {
+    "id": "tn_30_xss_plain_text_response",
+    "file": "cases/tn_30_xss_plain_text_response.py",
+    "vulnerable": false,
+    "rule": "PY-XSS",
+    "description": "Django HttpResponse with explicit text/plain content_type"
+  },
+  {
+    "id": "tn_31_xss_markup_int_cast",
+    "file": "cases/tn_31_xss_markup_int_cast.py",
+    "vulnerable": false,
+    "rule": "PY-XSS",
+    "description": "Markup() formatting an integer-coerced request parameter"
+  },
+  {
+    "id": "tn_32_xss_constant_mark_safe",
+    "file": "cases/tn_32_xss_constant_mark_safe.py",
+    "vulnerable": false,
+    "rule": "PY-XSS",
+    "description": "Django mark_safe() called with a static constant string"
+  }
+]
