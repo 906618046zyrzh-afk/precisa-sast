@@ -1,0 +1,27 @@
+services:
+  precisa-web:
+    build: .
+    image: precisa-sast:latest
+    container_name: precisa-web
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      # 生产测试时将待扫描代码库以只读方式挂载到 /workspace
+      - ${TARGET_REPO_PATH:-.}:/workspace:ro
+      - ./precisa_reports:/reports
+    command: ["serve", "--host", "0.0.0.0", "--port", "8080", "--root", "/workspace"]
+
+  # 可选全托管后台哨兵（按需启用: docker compose --profile watch up -d）
+  precisa-watch:
+    build: .
+    image: precisa-sast:latest
+    container_name: precisa-watch
+    profiles: ["watch"]
+    restart: unless-stopped
+    environment:
+      - PRECISA_WEBHOOK_URL=${PRECISA_WEBHOOK_URL:-}
+    volumes:
+      - ${TARGET_REPO_PATH:-.}:/workspace:ro
+      - ./precisa_reports:/reports
+    command: ["watch", "/workspace", "--report-dir", "/reports", "--interval", "10"]

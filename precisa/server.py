@@ -1,0 +1,199 @@
+"""Zero-dependency production HTTP API & Web Dashboard server (`python3 -m precisa serve`)."""
+import json
+import os
+import tempfile
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from precisa import __version__
+from precisa.analyzer import ProjectAnalyzer
+from precisa.rules import RULES
+from precisa.sarif import to_sarif
+
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _safe_resolve_under(base_dir, requested_path):
+    base_real = os.path.realpath(base_dir)
+    cand = os.path.realpath(os.path.join(base_real, requested_path.lstrip("/")))
+    if cand != base_real and not cand.startswith(base_real + os.sep):
+        raise ValueError("path escapes allowed scan root")
+    if not os.path.exists(cand):
+        raise FileNotFoundError("target path does not exist under scan root")
+    return cand
+
+
+def make_handler(scan_root):
+    scan_root_real = os.path.realpath(scan_root)
+
+    class PrecisaHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            # Clean structured access log
+            print("[precisa-web] %s - %s" % (self.address_string(), fmt % args), flush=True)
+
+        def _send_bytes(self, status, content_type, data):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _send_json(self, status, obj):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(status, "application/json; charset=utf-8", raw)
+
+        def _read_json(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 5 * 1024 * 1024:
+                raise ValueError("request body exceeds 5MB limit")
+            raw = self.rfile.read(length) if length else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/index.html"):
+                with open(os.path.join(WEB_DIR, "index.html"), "rb") as f:
+                    self._send_bytes(200, "text/html; charset=utf-8", f.read())
+                return
+            if path == "/logo.svg":
+                with open(os.path.join(WEB_DIR, "logo.svg"), "rb") as f:
+                    self._send_bytes(200, "image/svg+xml", f.read())
+                return
+            if path == "/api/health":
+                self._send_json(200, {
+                    "status": "ok",
+                    "name": "Precisa",
+                    "version": __version__,
+                    "languages": ["python"],
+                    "scan_root": scan_root_real,
+                    "rules_count": len(RULES),
+                })
+                return
+            if path == "/api/rules":
+                self._send_json(200, {"rules": RULES})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            path = self.path.split("?", 1)[0]
+            try:
+                body = self._read_json()
+                if path == "/api/scan/code":
+                    code = body.get("code", "")
+                    if not isinstance(code, str) or not code.strip():
+                        self._send_json(400, {"error": "empty code"})
+                        return
+                    fname = os.path.basename(str(body.get("filename", "snippet.py"))) or "snippet.py"
+                    if not fname.endswith(".py"):
+                        fname += ".py"
+                    audit = bool(body.get("audit", False))
+                    t0 = time.time()
+                    with tempfile.TemporaryDirectory() as td:
+                        fp = os.path.join(td, fname)
+                        with open(fp, "w", encoding="utf-8") as f:
+                            f.write(code)
+                        pa = ProjectAnalyzer(audit=audit)
+                        res = pa.scan_path(fp)
+                    elapsed_ms = round((time.time() - t0) * 1000.0, 2)
+                    self._send_json(200, {
+                        "elapsed_ms": elapsed_ms,
+                        "files_scanned": res["files_scanned"],
+                        "parse_errors": len(res["parse_errors"]),
+                        "findings": [x.to_dict() for x in res["findings"]],
+                        "suppressed": [x.to_dict() for x in res["suppressed"]],
+                        "sarif": to_sarif(res["findings"], base_dir=os.path.dirname(fp)),
+                    })
+                    return
+
+                if path == "/api/scan/path":
+                    rel = str(body.get("path", "."))
+                    audit = bool(body.get("audit", False))
+                    target = _safe_resolve_under(scan_root_real, rel)
+                    t0 = time.time()
+                    pa = ProjectAnalyzer(audit=audit)
+                    res = pa.scan_path(target)
+                    elapsed_ms = round((time.time() - t0) * 1000.0, 2)
+                    base = target if os.path.isdir(target) else os.path.dirname(target)
+                    self._send_json(200, {
+                        "target": rel,
+                        "elapsed_ms": elapsed_ms,
+                        "files_scanned": res["files_scanned"],
+                        "parse_errors": len(res["parse_errors"]),
+                        "findings": [x.to_dict() for x in res["findings"]],
+                        "suppressed": [x.to_dict() for x in res["suppressed"]],
+                        "sarif": to_sarif(res["findings"], base_dir=base),
+                    })
+                    return
+
+                if path == "/api/scan/benchmark":
+                    bench_json = os.path.join(PROJECT_ROOT, "benchmark", "cases.json")
+                    if not os.path.exists(bench_json):
+                        self._send_json(404, {"error": "benchmark corpus not packaged"})
+                        return
+                    t0 = time.time()
+                    with open(bench_json, "r", encoding="utf-8") as f:
+                        cases = json.load(f)
+                    tp = fp_cnt = tn = fn = 0
+                    per_rule = {}
+                    for c in cases:
+                        cpath = os.path.join(PROJECT_ROOT, "benchmark", c["file"])
+                        r = c["rule"]
+                        st = per_rule.setdefault(r, {"tp": 0, "fp": 0, "tn": 0, "fn": 0})
+                        res = ProjectAnalyzer(audit=False).scan_path(cpath)
+                        matched = {x.rule_id for x in res["findings"]}
+                        if c["vulnerable"]:
+                            if r in matched:
+                                tp += 1
+                                st["tp"] += 1
+                            else:
+                                fn += 1
+                                st["fn"] += 1
+                        else:
+                            if not res["findings"]:
+                                tn += 1
+                                st["tn"] += 1
+                            else:
+                                fp_cnt += 1
+                                st["fp"] += 1
+                    prec = tp / float(tp + fp_cnt) if (tp + fp_cnt) else 1.0
+                    rec = tp / float(tp + fn) if (tp + fn) else 0.0
+                    f1 = 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0
+                    self._send_json(200, {
+                        "elapsed_ms": round((time.time() - t0) * 1000.0, 2),
+                        "total_cases": len(cases),
+                        "tp": tp, "fp": fp_cnt, "tn": tn, "fn": fn,
+                        "precision": round(prec * 100, 2),
+                        "recall": round(rec * 100, 2),
+                        "f1": round(f1 * 100, 2),
+                        "per_rule": per_rule,
+                    })
+                    return
+
+                self._send_json(404, {"error": "not found"})
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
+            except FileNotFoundError as e:
+                self._send_json(404, {"error": str(e)})
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+
+    return PrecisaHandler
+
+
+def create_server(host="0.0.0.0", port=8080, scan_root="."):
+    return ThreadingHTTPServer((host, int(port)), make_handler(scan_root))
+
+
+def run_server(host="0.0.0.0", port=8080, scan_root="."):
+    srv = create_server(host=host, port=port, scan_root=scan_root)
+    print("Precisa Web Console listening on http://%s:%d (scan_root=%s)" % (
+        host, port, os.path.realpath(scan_root)
+    ), flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()

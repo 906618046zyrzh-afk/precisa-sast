@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Precisa 精盾 SAST — 近零误报静态安全分析控制台</title>
+<style>
+  :root {
+    --bg: #070B14;
+    --panel: #0F172A;
+    --panel2: #162033;
+    --border: #24324B;
+    --text: #E2E8F0;
+    --muted: #94A3B8;
+    --cyan: #38BDF8;
+    --indigo: #6366F1;
+    --emerald: #10B981;
+    --amber: #F59E0B;
+    --rose: #F43F5E;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: radial-gradient(circle at top right, #111D38 0%, var(--bg) 52%);
+    color: var(--text);
+    min-height: 100vh;
+    line-height: 1.55;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 16px 28px; border-bottom: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.85); backdrop-filter: blur(12px);
+    position: sticky; top: 0; z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 14px; }
+  .brand img { width: 42px; height: 42px; }
+  .brand h1 { font-size: 20px; font-weight: 700; letter-spacing: 0.4px; }
+  .brand h1 span { color: var(--cyan); font-weight: 500; font-size: 14px; margin-left: 8px; }
+  .brand p { font-size: 12px; color: var(--muted); }
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px;
+    border-radius: 999px; font-size: 12px; background: rgba(16,185,129,0.12);
+    border: 1px solid rgba(16,185,129,0.35); color: #6EE7B7;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+  main { max-width: 1360px; margin: 0 auto; padding: 24px 28px 48px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 22px; }
+  .kpi {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px 18px; position: relative; overflow: hidden;
+  }
+  .kpi .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
+  .kpi .val { font-size: 28px; font-weight: 700; margin-top: 6px; }
+  .kpi.danger .val { color: var(--rose); }
+  .kpi.safe .val { color: var(--emerald); }
+  .kpi.info .val { color: var(--cyan); }
+  .grid { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 20px; align-items: start; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    overflow: hidden;
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 14px 18px; border-bottom: 1px solid var(--border); background: var(--panel2);
+    flex-wrap: wrap;
+  }
+  .tabs { display: flex; gap: 6px; }
+  .tab {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 500;
+  }
+  .tab.active {
+    background: rgba(56,189,248,0.14); border-color: rgba(56,189,248,0.35); color: var(--cyan);
+  }
+  .card-body { padding: 16px 18px; }
+  textarea {
+    width: 100%; min-height: 360px; background: #090E1A; color: #E2E8F0;
+    border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 13px; line-height: 1.5; resize: vertical; outline: none;
+  }
+  textarea:focus, input[type="text"]:focus { border-color: var(--cyan); }
+  input[type="text"] {
+    width: 100%; background: #090E1A; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px 12px; font-size: 13px; outline: none;
+  }
+  .toolbar { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; gap: 10px; flex-wrap: wrap; }
+  .btn-group { display: flex; gap: 8px; flex-wrap: wrap; }
+  button.btn {
+    border: 1px solid var(--border); background: var(--panel2); color: var(--text);
+    padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 500;
+    transition: all 0.15s ease;
+  }
+  button.btn:hover { border-color: var(--cyan); color: #fff; }
+  button.btn.primary {
+    background: linear-gradient(135deg, #0284C7, #4F46E5); border: none; color: #fff; font-weight: 600;
+  }
+  button.btn.primary:hover { filter: brightness(1.1); }
+  label.chk { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; }
+  .finding {
+    border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 12px;
+    background: rgba(9, 14, 26, 0.7);
+  }
+  .finding.sev-critical { border-left: 4px solid var(--rose); }
+  .finding.sev-high { border-left: 4px solid #FB7185; }
+  .finding.sev-medium { border-left: 4px solid var(--amber); }
+  .finding.sev-audit { border-left: 4px solid var(--indigo); }
+  .finding.suppressed { border-left: 4px solid var(--emerald); }
+  .f-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
+    text-transform: uppercase;
+  }
+  .b-crit { background: rgba(244,63,94,0.2); color: #FDA4AF; }
+  .b-high { background: rgba(251,113,133,0.18); color: #FECDD3; }
+  .b-med  { background: rgba(245,158,11,0.2); color: #FDE68A; }
+  .b-safe { background: rgba(16,185,129,0.18); color: #6EE7B7; }
+  .b-cwe  { background: rgba(56,189,248,0.16); color: #7DD3FC; }
+  .code-line {
+    margin: 8px 0; padding: 8px 10px; border-radius: 6px; background: #0B1220;
+    font-family: ui-monospace, monospace; font-size: 12px; color: #BAE6FD; overflow-x: auto;
+  }
+  .proof-grid { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  .proof-chip {
+    font-size: 11px; padding: 3px 8px; border-radius: 999px;
+    background: rgba(16,185,129,0.12); border: 1px solid rgba(16,185,129,0.3); color: #A7F3D0;
+  }
+  .trace { margin-top: 8px; padding-left: 12px; border-left: 2px dashed #334155; font-size: 12px; color: #CBD5E1; }
+  .trace-step { margin: 4px 0; font-family: ui-monospace, monospace; }
+  .empty { text-align: center; padding: 36px 12px; color: var(--muted); font-size: 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-weight: 600; }
+  @media (max-width: 960px) { .grid, .kpis { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <img src="/logo.svg" alt="Precisa Logo">
+    <div>
+      <h1>Precisa <span>精盾 SAST</span></h1>
+      <p>五阶段零误报证明流水线 · 跨函数不动点污点分析 · SARIF 2.1.0</p>
+    </div>
+  </div>
+  <div class="status-pill" id="healthPill"><span class="dot"></span><span>引擎连接中...</span></div>
+</header>
+
+<main>
+  <section class="kpis">
+    <div class="kpi danger"><div class="label">已证成真漏洞 (Proven)</div><div class="val" id="kFindings">0</div></div>
+    <div class="kpi safe"><div class="label">五阶段证明拦截 (0-FP 抑制)</div><div class="val" id="kSuppressed">0</div></div>
+    <div class="kpi info"><div class="label">扫描文件数</div><div class="val" id="kFiles">0</div></div>
+    <div class="kpi"><div class="label">引擎耗时 (ms)</div><div class="val" id="kTime">0</div></div>
+  </section>
+
+  <section class="grid">
+    <!-- Left Panel: Input -->
+    <div class="card">
+      <div class="card-head">
+        <div class="tabs">
+          <button class="tab active" onclick="switchMode('code', this)">代码沙箱扫描</button>
+          <button class="tab" onclick="switchMode('path', this)">挂载目录扫描</button>
+          <button class="tab" onclick="switchMode('bench', this)">64 用例实时基准</button>
+        </div>
+        <label class="chk"><input type="checkbox" id="chkAudit"> 开启密钥审计层 (--audit)</label>
+      </div>
+      <div class="card-body">
+        <div id="pane-code">
+          <textarea id="codeInput" spellcheck="false"></textarea>
+          <div class="toolbar">
+            <div class="btn-group">
+              <button class="btn" onclick="loadPreset('vuln')">加载：跨函数真漏洞样本</button>
+              <button class="btn" onclick="loadPreset('safe')">加载：易误报安全样本 (0-FP)</button>
+            </div>
+            <button class="btn primary" onclick="scanCode()">立即证明扫描</button>
+          </div>
+        </div>
+
+        <div id="pane-path" style="display:none">
+          <p style="font-size:13px;color:var(--muted);margin-bottom:10px">
+            输入相对挂载根目录（Docker 默认 <code>/workspace</code>）的子路径进行全项目跨模块扫描：
+          </p>
+          <input type="text" id="pathInput" value="." placeholder="例如: . 或 src/backend">
+          <div class="toolbar">
+            <span style="font-size:12px;color:var(--muted)" id="rootHint">Root: /workspace</span>
+            <button class="btn primary" onclick="scanPath()">扫描目录</button>
+          </div>
+        </div>
+
+        <div id="pane-bench" style="display:none">
+          <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
+            一键对内置 64 个正负对抗用例（32 个真漏洞 + 32 个高迷惑性安全样本）执行在线实时验证，检验准确率与召回率：
+          </p>
+          <button class="btn primary" onclick="runBenchmark()">运行 64 用例对抗基准</button>
+          <div id="benchResult" style="margin-top:14px"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right Panel: Results -->
+    <div class="card">
+      <div class="card-head">
+        <div class="tabs">
+          <button class="tab active" id="tabFnd" onclick="switchResTab('findings', this)">已证成漏洞 (<span id="cntFnd">0</span>)</button>
+          <button class="tab" id="tabSup" onclick="switchResTab('suppressed', this)">证明拦截详情 (<span id="cntSup">0</span>)</button>
+        </div>
+        <div class="btn-group">
+          <button class="btn" onclick="downloadExport('sarif')">导出 SARIF 2.1.0</button>
+          <button class="btn" onclick="downloadExport('json')">导出 JSON</button>
+        </div>
+      </div>
+      <div class="card-body" id="resultPane" style="max-height:540px;overflow-y:auto">
+        <div class="empty">点击左侧「立即证明扫描」查看完整 Source → Sink 证据链与五阶段证明状态</div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+const PRESETS = {
+  vuln: `import os, sqlite3
+from flask import request
+
+def build_query(username):
+    return f"SELECT * FROM users WHERE name = '{username}'"
+
+def run_ping(host):
+    os.system("ping -c 1 " + host)
+
+def profile_handler(cursor):
+    user = request.args["user"]
+    cursor.execute(build_query(user))     # 跨函数 SQL 注入 (CWE-89)
+    run_ping(request.args["host"])        # 跨函数命令注入 (CWE-78)
+`,
+  safe: `import os, re, shlex, sqlite3, subprocess, requests
+from flask import request, abort
+
+def safe_handler(cursor):
+    u = request.args["user"]
+    # 1) 参数化 SQL：用户数据在 params 槽位而非 SQL 语句槽位
+    cursor.execute("SELECT * FROM users WHERE name = ?", (u,))
+    # 2) subprocess 参数列表且无 shell=True
+    subprocess.run(["ping", "-c", "1", u])
+    # 3) int() 类型强转锁定为安全数值
+    uid = int(request.args["id"])
+    cursor.execute(f"SELECT * FROM users WHERE id = {uid}")
+    # 4) 常量协议+域名锁定前缀（无 SSRF）
+    requests.get("https://api.github.com/users/" + u)
+    # 5) 路径敏感支配守卫：未通过正则提前 abort
+    if not re.fullmatch(r"[a-z0-9_]+", u):
+        abort(400)
+    os.system("id " + u)
+    return "ok"
+    eval(request.args["dead"])            # 6) return 之后不可达死代码
+`
+};
+
+let lastData = null;
+let curResTab = "findings";
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function loadPreset(k) { document.getElementById("codeInput").value = PRESETS[k]; }
+
+function switchMode(m, el) {
+  ["code","path","bench"].forEach(x => document.getElementById("pane-" + x).style.display = x === m ? "block" : "none");
+  el.parentNode.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+  el.classList.add("active");
+}
+
+function switchResTab(t, el) {
+  curResTab = t;
+  el.parentNode.querySelectorAll(".tab").forEach(x => x.classList.remove("active"));
+  el.classList.add("active");
+  renderResults();
+}
+
+function renderResults() {
+  const pane = document.getElementById("resultPane");
+  if (!lastData) return;
+  const list = curResTab === "findings" ? (lastData.findings || []) : (lastData.suppressed || []);
+  if (!list.length) {
+    pane.innerHTML = curResTab === "findings"
+      ? '<div class="empty" style="color:#6EE7B7">✓ 0 漏洞：所有检测路径均安全或已被五阶段证明流水线证伪。</div>'
+      : '<div class="empty">当前扫描无被抑制的安全候选。</div>';
+    return;
+  }
+  if (curResTab === "findings") {
+    pane.innerHTML = list.map(f => {
+      const sevCls = f.severity === "critical" ? "b-crit" : (f.severity === "high" ? "b-high" : "b-med");
+      const traceHtml = (f.trace || []).map(s => `<div class="trace-step">→ ${esc(s.file.split("/").pop())}:${s.line}  ${esc(s.step)}</div>`).join("");
+      const proofs = Object.keys(f.proof || {}).map(k => `<span class="proof-chip">✓ ${esc(k)}</span>`).join("");
+      return `<div class="finding sev-${esc(f.severity)}">
+        <div class="f-top">
+          <div><span class="badge ${sevCls}">${esc(f.rule_id)}</span> <span class="badge b-cwe">${esc(f.cwe)}</span> <strong>${esc(f.title)}</strong></div>
+          <span style="font-size:12px;color:var(--muted)">${esc(f.file.split("/").pop())}:${f.line}</span>
+        </div>
+        ${f.code ? `<div class="code-line">${esc(f.code)}</div>` : ""}
+        <div class="proof-grid">${proofs}</div>
+        <div class="trace">${traceHtml}</div>
+        <div style="font-size:12px;color:#93C5FD;margin-top:8px">修复建议：${esc(f.help)}</div>
+      </div>`;
+    }).join("");
+  } else {
+    pane.innerHTML = list.map(s => `<div class="finding suppressed">
+      <div class="f-top">
+        <div><span class="badge b-safe">已拦截 ${esc(s.failed_stage)}</span> <span class="badge b-cwe">${esc(s.rule_id)}</span></div>
+        <span style="font-size:12px;color:var(--muted)">${esc(s.file.split("/").pop())}:${s.line}</span>
+      </div>
+      ${s.code ? `<div class="code-line">${esc(s.code)}</div>` : ""}
+      <div style="font-size:12px;color:#A7F3D0;margin-top:6px">证明抑制原因：${esc(s.reason)}</div>
+    </div>`).join("");
+  }
+}
+
+function updateStats(d) {
+  lastData = d;
+  document.getElementById("kFindings").textContent = (d.findings || []).length;
+  document.getElementById("kSuppressed").textContent = (d.suppressed || []).length;
+  document.getElementById("kFiles").textContent = d.files_scanned || 0;
+  document.getElementById("kTime").textContent = d.elapsed_ms || 0;
+  document.getElementById("cntFnd").textContent = (d.findings || []).length;
+  document.getElementById("cntSup").textContent = (d.suppressed || []).length;
+  renderResults();
+}
+
+async function scanCode() {
+  const res = await fetch("/api/scan/code", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({code: document.getElementById("codeInput").value, audit: document.getElementById("chkAudit").checked})
+  });
+  const d = await res.json();
+  if (!res.ok) return alert(d.error || "扫描失败");
+  updateStats(d);
+}
+
+async function scanPath() {
+  const res = await fetch("/api/scan/path", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({path: document.getElementById("pathInput").value, audit: document.getElementById("chkAudit").checked})
+  });
+  const d = await res.json();
+  if (!res.ok) return alert(d.error || "扫描失败");
+  updateStats(d);
+}
+
+async function runBenchmark() {
+  const box = document.getElementById("benchResult");
+  box.innerHTML = '<div style="color:var(--cyan)">正在运行 64 个正负对抗用例...</div>';
+  const res = await fetch("/api/scan/benchmark", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+  const d = await res.json();
+  if (!res.ok) { box.innerHTML = '<div style="color:var(--rose)">' + esc(d.error) + '</div>'; return; }
+  let rows = Object.keys(d.per_rule).sort().map(r => {
+    const s = d.per_rule[r];
+    return `<tr><td><code>${esc(r)}</code></td><td>${s.tp}</td><td>${s.fp}</td><td>${s.tn}</td><td>${s.fn}</td></tr>`;
+  }).join("");
+  box.innerHTML = `<div style="padding:10px;border-radius:8px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);color:#A7F3D0">
+    Precision: <strong>${d.precision}%</strong> (FP=${d.fp}) · Recall: <strong>${d.recall}%</strong> · F1: <strong>${d.f1}%</strong> · 耗时 ${d.elapsed_ms} ms
+  </div>
+  <table><thead><tr><th>规则</th><th>TP</th><th>FP</th><th>TN</th><th>FN</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function downloadExport(fmt) {
+  if (!lastData) return alert("请先运行一次扫描");
+  const content = fmt === "sarif" ? JSON.stringify(lastData.sarif, null, 2) : JSON.stringify(lastData, null, 2);
+  const blob = new Blob([content], {type: "application/json"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = fmt === "sarif" ? "precisa-report.sarif" : "precisa-report.json";
+  a.click();
+}
+
+(async function init() {
+  loadPreset("vuln");
+  try {
+    const r = await fetch("/api/health");
+    const h = await r.json();
+    document.getElementById("healthPill").innerHTML =
+      `<span class="dot"></span><span>v${esc(h.version)} · Python · ${h.rules_count} 规则就绪</span>`;
+    document.getElementById("rootHint").textContent = "Scan Root: " + h.scan_root;
+  } catch (e) {
+    document.getElementById("healthPill").textContent = "离线";
+  }
+})();
+</script>
+</body>
+</html>

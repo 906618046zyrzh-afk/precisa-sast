@@ -6,6 +6,7 @@ import unittest
 from precisa.analyzer import ProjectAnalyzer
 from precisa.cli import main as cli_main
 from precisa.daemon import SecuritySentinel, init_ci
+from precisa.server import _safe_resolve_under, make_handler
 
 
 class TestPrecisaEngine(unittest.TestCase):
@@ -169,6 +170,19 @@ class TestPrecisaEngine(unittest.TestCase):
             self.assertEqual(len(created), 2)
             self.assertTrue(os.path.exists(os.path.join(td, ".git", "hooks", "pre-commit")))
             self.assertTrue(os.path.exists(os.path.join(td, ".github", "workflows", "precisa-sast.yml")))
+
+    def test_web_server_assets_and_path_containment(self):
+        web_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "precisa", "web")
+        self.assertTrue(os.path.exists(os.path.join(web_dir, "index.html")))
+        self.assertTrue(os.path.exists(os.path.join(web_dir, "logo.svg")))
+        with tempfile.TemporaryDirectory() as td:
+            sub = os.path.join(td, "ok.py")
+            with open(sub, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            self.assertEqual(_safe_resolve_under(td, "ok.py"), os.path.realpath(sub))
+            with self.assertRaises(ValueError):
+                _safe_resolve_under(td, "../../etc/passwd")
+        self.assertTrue(callable(make_handler(".")))
 
 
 if __name__ == "__main__":

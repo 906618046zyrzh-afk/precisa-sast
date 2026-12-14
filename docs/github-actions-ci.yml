@@ -1,0 +1,21 @@
+name: Precisa CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  test-and-benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run unit tests
+        run: python3 -m unittest discover -v
+      - name: Run 64-case Zero-FP adversarial benchmark
+        run: python3 benchmark/run.py
+      - name: Self-scan (0 findings gate)
+        run: python3 -m precisa scan precisa --format sarif --out self.sarif

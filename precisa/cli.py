@@ -8,6 +8,7 @@ from precisa.analyzer import ProjectAnalyzer
 from precisa.custom_rules import load_custom_rules
 from precisa.daemon import SecuritySentinel, init_ci
 from precisa.sarif import to_sarif
+from precisa.server import run_server
 
 
 def _fmt_text(result, show_suppressed=False, base_dir=None):
@@ -116,6 +117,11 @@ def cmd_init_ci(args):
     return 0
 
 
+def cmd_serve(args):
+    run_server(host=args.host, port=args.port, scan_root=args.root)
+    return 0
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="precisa", description="Precisa: Proof-driven Python SAST scanner")
     sub = ap.add_subparsers(dest="cmd")
@@ -148,6 +154,12 @@ def build_parser():
     p_ci.add_argument("--no-hook", action="store_true", help="Skip .git/hooks/pre-commit")
     p_ci.add_argument("--no-github", action="store_true", help="Skip .github/workflows/precisa-sast.yml")
     p_ci.set_defaults(func=cmd_init_ci)
+
+    p_srv = sub.add_parser("serve", help="Start production Web UI & HTTP REST API server")
+    p_srv.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
+    p_srv.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080)")
+    p_srv.add_argument("--root", default=".", help="Allowed root directory for /api/scan/path")
+    p_srv.set_defaults(func=cmd_serve)
 
     return ap
 

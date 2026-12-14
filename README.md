@@ -1,6 +1,10 @@
-# Precisa —— 基于五阶段证明流水线的近零误报 Python 静态安全扫描引擎 (SAST)
+<p align="center">
+  <img src="precisa/web/logo.svg" width="96" alt="Precisa 精盾 SAST Logo" />
+</p>
 
-> **零外部依赖（纯 Python 3.9+ 标准库 `ast`） · 跨模块不动点函数摘要 · 路径敏感支配守卫（Barrier Guards） · 五阶段零误报证明流水线 · SARIF 2.1.0 完整证据链输出**
+# Precisa（精盾 SAST）—— 基于五阶段证明流水线的近零误报 Python 静态安全扫描引擎
+
+> **零外部依赖（纯 Python 3.9+ 标准库 `ast`） · 跨模块不动点函数摘要 · 路径敏感支配守卫（Barrier Guards） · 五阶段零误报证明流水线 · 内置 Web 控制台 & SARIF 2.1.0 · Docker 生产一键部署**
 
 ---
 
@@ -112,7 +116,15 @@ python3 -m precisa scan /path/to/project --format json --audit
 # 5. 加载自定义声明式规则 JSON
 python3 -m precisa scan /path/to/project --rules my_rules.json
 
-# 6. 运行基准评估与单元测试
+# 6. 启动 Web 控制台与 REST API（浏览器访问 http://localhost:8080）
+python3 -m precisa serve --host 0.0.0.0 --port 8080 --root /path/to/your_project
+
+# 7. Docker 生产一键部署（Web 控制台 + 可选 watch 哨兵）
+TARGET_REPO_PATH=/path/to/your_project docker compose up -d
+# 或一次性 CLI 镜像扫描任意目录：
+docker run --rm -v /path/to/your_project:/workspace:ro precisa-sast:latest scan /workspace --format sarif
+
+# 8. 运行基准评估与单元测试
 python3 benchmark/run.py
 python3 -m unittest discover -v
 ```
