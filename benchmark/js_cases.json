@@ -1,0 +1,122 @@
+[
+  {
+    "file": "js_cases/tp_01_sqli_template.js",
+    "rule": "JS-SQLI",
+    "expected": true
+  },
+  {
+    "file": "js_cases/tp_02_sqli_interproc.ts",
+    "rule": "JS-SQLI",
+    "expected": true
+  },
+  {
+    "file": "js_cases/tn_01_sqli_parameterized.js",
+    "rule": "JS-SQLI",
+    "expected": false
+  },
+  {
+    "file": "js_cases/tn_02_sqli_parseint.js",
+    "rule": "JS-SQLI",
+    "expected": false
+  },
+  {
+    "file": "js_cases/tp_03_cmdi_exec.js",
+    "rule": "JS-CMDI",
+    "expected": true
+  },
+  {
+    "file": "js_cases/tp_04_cmdi_spawn_shell.js",
+    "rule": "JS-CMDI",
+    "expected": true
+  },
+  {
+    "file": "js_cases/tn_03_cmdi_execfile_safe.js",
+    "rule": "JS-CMDI",
+    "expected": false
+  },
+  {
+    "file": "js_cases/tn_04_cmdi_allowlist.js",
+    "rule": "JS-CMDI",
+    "expected": false
+  },
+  {
+    "file": "js_cases/tp_05_codei_eval.js",
+    "rule": "JS-CODEI",
+    "expected": true
+  },
+  {
+    "file": "js_cases/tn_05_codei_dead_branch.js",
+    "rule": "JS-CODEI",
+    "expected": false
+  },
+  {
+    "file": "js_cases/tp_06_deser_nodeserialize.js",
+    "rule": "JS-DESER",
+    "expected": true
+  },
+  {
+    "file": "js_cases/tn_06_deser_json_parse.js",
+    "rule": "JS-DESER",
+    "expected": false
+  },
+  {
+    "file": "js_cases/tp_07_path_fs_read.js",
+    "rule": "JS-PATH",
+    "expected": true
+  },
+  {
+    "file": "js_cases/tn_07_path_basename.js",
+    "rule": "JS-PATH",
+    "expected": false
+  },
+  {
+    "file": "js_cases/tn_08_path_startswith_guard.js",
+    "rule": "JS-PATH",
+    "expected": false
+  },
+  {
+    "file": "js_cases/tp_08_ssrf_fetch.js",
+    "rule": "JS-SSRF",
+    "expected": true
+  },
+  {
+    "file": "js_cases/tp_09_ssrf_axios.ts",
+    "rule": "JS-SSRF",
+    "expected": true
+  },
+  {
+    "file": "js_cases/tn_09_ssrf_fixed_host.js",
+    "rule": "JS-SSRF",
+    "expected": false
+  },
+  {
+    "file": "js_cases/tp_10_ssti_ejs.js",
+    "rule": "JS-SSTI",
+    "expected": true
+  },
+  {
+    "file": "js_cases/tn_10_ssti_const_tpl.js",
+    "rule": "JS-SSTI",
+    "expected": false
+  },
+  {
+    "file": "js_cases/tp_11_xss_res_send.js",
+    "rule": "JS-XSS",
+    "expected": true
+  },
+  {
+    "file": "js_cases/tp_12_xss_innerhtml.js",
+    "rule": "JS-XSS",
+    "expected": true
+  },
+  {
+    "file": "js_cases/tn_11_xss_dompurify.js",
+    "rule": "JS-XSS",
+    "expected": false
+  },
+  {
+    "file": "js_cases/tn_12_xss_res_json.js",
+    "rule": "JS-XSS",
+    "expected": false
+  }
+]
