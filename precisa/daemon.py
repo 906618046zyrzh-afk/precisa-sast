@@ -20,6 +20,8 @@ import urllib.request
 
 from precisa.analyzer import ProjectAnalyzer
 from precisa.custom_rules import load_custom_rules
+from precisa.integrations.gitlab import GITLAB_CI_TEMPLATE
+from precisa.integrations.jenkins import JENKINSFILE_TEMPLATE
 from precisa.languages import collect_source_files
 from precisa.sarif import to_sarif
 
@@ -202,7 +204,8 @@ jobs:
 """
 
 
-def init_ci(repo_path, install_hook=True, install_github_actions=True):
+def init_ci(repo_path, install_hook=True, install_github_actions=True,
+            install_gitlab=False, install_jenkins=False):
     repo = os.path.abspath(repo_path)
     precisa_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     created = []
@@ -222,4 +225,14 @@ def init_ci(repo_path, install_hook=True, install_github_actions=True):
         with open(wf_path, "w", encoding="utf-8") as f:
             f.write(GITHUB_ACTIONS_TEMPLATE)
         created.append(wf_path)
+    if install_gitlab:
+        gl_path = os.path.join(repo, ".gitlab-ci.yml")
+        with open(gl_path, "w", encoding="utf-8") as f:
+            f.write(GITLAB_CI_TEMPLATE)
+        created.append(gl_path)
+    if install_jenkins:
+        jk_path = os.path.join(repo, "Jenkinsfile")
+        with open(jk_path, "w", encoding="utf-8") as f:
+            f.write(JENKINSFILE_TEMPLATE)
+        created.append(jk_path)
     return created

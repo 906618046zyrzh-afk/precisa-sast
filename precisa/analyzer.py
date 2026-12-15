@@ -12,6 +12,7 @@ import re
 from collections import namedtuple
 
 from precisa.custom_rules import CustomRulesRegistry
+from precisa.evidence import enrich_finding_evidence
 from precisa.languages import (
     collect_source_files,
     get_language_backend,
@@ -425,6 +426,8 @@ class ProjectAnalyzer(object):
                 all_suppressed.setdefault(s.key(), s)
 
         findings_list = sorted(all_findings.values(), key=lambda x: (x.file, x.line, x.col, x.rule_id))
+        for f in findings_list:
+            enrich_finding_evidence(f, attack_surface=all_surface, base_dir=root_dir)
         # Deduplicate suppressed entries if a real finding exists at the exact same rule/file/line
         finding_locs = {(f.rule_id, f.file, f.line) for f in findings_list}
         suppressed_list = [

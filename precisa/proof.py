@@ -43,12 +43,18 @@ class Finding(object):
         self.source_origin = source_origin
         self.trace = list(trace)
         self.proof = proof_summary
+        # Populated by precisa.evidence.enrich_finding_evidence
+        self.fingerprint = ""
+        self.entrypoint = None
+        self.call_stack = []
+        self.sink_context = None
 
     def key(self):
         return (self.rule_id, self.file, self.line, self.col, self.sink_name)
 
     def to_dict(self):
-        return {
+        out = {
+            "fingerprint": self.fingerprint,
             "rule_id": self.rule_id,
             "name": self.name,
             "title": self.title,
@@ -72,6 +78,13 @@ class Finding(object):
             ],
             "proof": self.proof,
         }
+        if self.entrypoint:
+            out["entrypoint"] = self.entrypoint
+        if self.call_stack:
+            out["call_stack"] = self.call_stack
+        if self.sink_context:
+            out["sink_context"] = self.sink_context
+        return out
 
 
 class SuppressedFinding(object):

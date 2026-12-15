@@ -1,0 +1,127 @@
+{
+  "name": "Precisa SAST — Financial SecOps (GitLab MR + Nightly Full -> Jira Cloud)",
+  "nodes": [
+    {
+      "id": "1",
+      "name": "GitLab MR Webhook (Local)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 220],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "precisa-gitlab-mr",
+        "responseMode": "onReceived"
+      }
+    },
+    {
+      "id": "2",
+      "name": "Nightly Full Scan Cron (02:00)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [200, 440],
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "cronExpression", "expression": "0 2 * * *" }]
+        }
+      }
+    },
+    {
+      "id": "3",
+      "name": "Trigger Precisa Async Job (Incremental)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 220],
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:8080/api/jobs",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ path: '.', mode: 'incremental', baseline: '.precisa-baseline.json', ai_review: true, callback_url: 'http://localhost:5678/webhook/precisa-result', meta: { project_id: $json.project?.id, mr_iid: $json.object_attributes?.iid } }) }}"
+      }
+    },
+    {
+      "id": "4",
+      "name": "Trigger Precisa Async Job (Full Deep Audit)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 440],
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:8080/api/jobs",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ path: '.', mode: 'full', deep_audit: true, save_baseline: '.precisa-baseline.json', callback_url: 'http://localhost:5678/webhook/precisa-result' }) }}"
+      }
+    },
+    {
+      "id": "5",
+      "name": "Precisa Scan Callback Receiver",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 700],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "precisa-result",
+        "responseMode": "onReceived"
+      }
+    },
+    {
+      "id": "6",
+      "name": "Has New/Proven Findings?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [480, 700],
+      "parameters": {
+        "conditions": {
+          "number": [{ "value1": "={{ $json.summary.total_findings }}", "operation": "larger", "value2": 0 }]
+        }
+      }
+    },
+    {
+      "id": "7",
+      "name": "Create Jira Cloud Issue (SaaS)",
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [760, 620],
+      "parameters": {
+        "resource": "issue",
+        "operation": "create",
+        "project": "SEC",
+        "issueType": "Bug",
+        "summary": "=[Precisa SAST] {{ $json.findings[0].cwe }} {{ $json.findings[0].title }}",
+        "additionalFields": {
+          "description": "={{ JSON.stringify($json.findings[0].call_stack, null, 2) }}"
+        }
+      }
+    },
+    {
+      "id": "8",
+      "name": "Post GitLab MR Comment (Local)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [760, 800],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://gitlab.local/api/v4/projects/{{ $json.meta.project_id }}/merge_requests/{{ $json.meta.mr_iid }}/notes",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "PRIVATE-TOKEN", "value": "={{ $env.GITLAB_TOKEN }}" }]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ body: 'Precisa SAST found ' + $json.summary.total_findings + ' proven finding(s).' }) }}"
+      }
+    }
+  ],
+  "connections": {
+    "GitLab MR Webhook (Local)": { "main": [[{ "node": "Trigger Precisa Async Job (Incremental)", "type": "main", "index": 0 }]] },
+    "Nightly Full Scan Cron (02:00)": { "main": [[{ "node": "Trigger Precisa Async Job (Full Deep Audit)", "type": "main", "index": 0 }]] },
+    "Precisa Scan Callback Receiver": { "main": [[{ "node": "Has New/Proven Findings?", "type": "main", "index": 0 }]] },
+    "Has New/Proven Findings?": {
+      "main": [[
+        { "node": "Create Jira Cloud Issue (SaaS)", "type": "main", "index": 0 },
+        { "node": "Post GitLab MR Comment (Local)", "type": "main", "index": 0 }
+      ]]
+    }
+  }
+}
