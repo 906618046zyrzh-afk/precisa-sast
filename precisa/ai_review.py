@@ -16,6 +16,7 @@ import json
 import linecache
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 
@@ -76,7 +77,8 @@ def _extract_json_obj(raw_text):
 
 
 class AIReviewer(object):
-    def __init__(self, base_url=None, api_key=None, model=None, timeout=30, transport=None):
+    def __init__(self, base_url=None, api_key=None, model=None, timeout=30, max_retries=3,
+                 max_calls=50, cache_path=None, transport=None):
         self.base_url = (
             base_url
             or os.environ.get("PRECISA_AI_BASE_URL")
@@ -92,7 +94,37 @@ class AIReviewer(object):
         )
         self.model = model or os.environ.get("PRECISA_AI_MODEL") or DEFAULT_MODEL
         self.timeout = timeout
+        self.max_retries = max(1, int(max_retries))
+        self.max_calls = max(1, int(max_calls))
+        self.calls_made = 0
+        self.cache_hits = 0
+        self.cache_path = cache_path
+        self._cache = self._load_cache(cache_path)
         self._transport = transport
+
+    def _load_cache(self, path):
+        if not path or not os.path.exists(path):
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_cache(self):
+        if not self.cache_path:
+            return
+        try:
+            d = os.path.dirname(os.path.abspath(self.cache_path))
+            if d:
+                os.makedirs(d, exist_ok=True)
+            tmp = self.cache_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._cache, f, indent=2, ensure_ascii=False)
+            os.replace(tmp, self.cache_path)
+        except Exception:
+            pass
 
     def is_configured(self):
         if self._transport is not None:
@@ -104,6 +136,9 @@ class AIReviewer(object):
         return ("localhost" in low) or ("127.0.0.1" in low)
 
     def _chat_json(self, system_prompt, user_prompt):
+        if self.calls_made >= self.max_calls:
+            raise RuntimeError("AI call budget exceeded (%d calls)" % self.max_calls)
+        self.calls_made += 1
         payload = {
             "model": self.model,
             "temperature": 0.0,
@@ -119,20 +154,29 @@ class AIReviewer(object):
         url = self.base_url + "/chat/completions"
         headers = {
             "Content-Type": "application/json",
-            "User-Agent": "precisa-ai-review/0.2",
+            "User-Agent": "precisa-ai-review/0.3",
         }
         if self.api_key:
             headers["Authorization"] = "Bearer %s" % self.api_key
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            method="POST",
-            headers=headers,
-        )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8", errors="replace"))
-        content = body.get("choices", [{}])[0].get("message", {}).get("content", "")
-        return _extract_json_obj(content)
+
+        last_err = None
+        for attempt in range(self.max_retries):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    method="POST",
+                    headers=headers,
+                )
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                content = body.get("choices", [{}])[0].get("message", {}).get("content", "")
+                return _extract_json_obj(content)
+            except Exception as e:
+                last_err = e
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(4.0, 0.5 * (2 ** attempt)))
+        raise last_err
 
     def review_findings(self, findings, attack_surface=()):
         """Adversarially review static findings and return (reviews_list, learned_sanitizers)."""
@@ -146,29 +190,47 @@ class AIReviewer(object):
             surface_by_file.setdefault(ep["file"], []).append(ep)
 
         for f in findings:
+            fp = getattr(f, "fingerprint", "")
+            cache_key = "%s|%s" % (self.model, fp) if fp else ""
+            if cache_key and cache_key in self._cache:
+                self.cache_hits += 1
+                cached = dict(self._cache[cache_key])
+                cached["cached"] = True
+                reviews.append(cached)
+                continue
+
             snippet = _read_snippet(f.file, f.line, radius=14)
-            trace_text = "\n".join(
-                "  - %s:%d  %s" % (os.path.basename(s.file), s.line, s.msg) for s in f.trace
-            )
-            eps = surface_by_file.get(f.file, [])
+            if getattr(f, "call_stack", None):
+                trace_text = "\n".join(
+                    "  Frame #%d [%s] %s:%d (%s) — %s" % (
+                        fr["frame"], fr["role"], fr["file"], fr["line"], fr["symbol"], fr["step"]
+                    ) for fr in f.call_stack
+                )
+            else:
+                trace_text = "\n".join(
+                    "  - %s:%d  %s" % (os.path.basename(s.file), s.line, s.msg) for s in f.trace
+                )
+            eps = [f.entrypoint] if getattr(f, "entrypoint", None) else surface_by_file.get(f.file, [])
             ep_text = json.dumps(eps[:5], ensure_ascii=False) if eps else "none"
             user_prompt = (
                 "Finding:\n"
                 "- Rule: %s (%s, %s)\n"
+                "- Fingerprint: %s\n"
                 "- Location: %s:%d\n"
                 "- Sink: %s\n"
                 "- Source: [%s] %s\n"
-                "- Trace:\n%s\n"
-                "- Endpoints in file: %s\n\n"
+                "- Call Stack:\n%s\n"
+                "- Entrypoint / Endpoints: %s\n\n"
                 "Code context:\n```\n%s\n```"
             ) % (
-                f.rule_id, f.cwe, f.severity, os.path.basename(f.file), f.line,
+                f.rule_id, f.cwe, f.severity, fp, os.path.basename(f.file), f.line,
                 f.sink_name, f.source_kind, f.source_origin, trace_text, ep_text, snippet
             )
             try:
                 data = self._chat_json(REVIEW_SYSTEM_PROMPT, user_prompt)
             except Exception as e:
                 reviews.append({
+                    "fingerprint": fp,
                     "rule_id": f.rule_id,
                     "file": f.file,
                     "line": f.line,
@@ -182,7 +244,8 @@ class AIReviewer(object):
             verdict = str(data.get("verdict", "inconclusive")).lower()
             if verdict not in ("confirmed", "refuted", "inconclusive"):
                 verdict = "inconclusive"
-            reviews.append({
+            rv_item = {
+                "fingerprint": fp,
                 "rule_id": f.rule_id,
                 "file": f.file,
                 "line": f.line,
@@ -190,13 +253,17 @@ class AIReviewer(object):
                 "adjusted_severity": str(data.get("adjusted_severity", f.severity)).lower(),
                 "reason": str(data.get("reason", "")),
                 "poc_sketch": str(data.get("poc_sketch", "")),
-            })
+            }
+            reviews.append(rv_item)
+            if cache_key:
+                self._cache[cache_key] = rv_item
             ls = data.get("learned_sanitizer")
             if isinstance(ls, dict) and ls.get("name"):
                 learned_sanitizers.append({
                     "name": str(ls["name"]),
                     "rules": list(ls.get("rules") or [f.rule_id]),
                 })
+        self._save_cache()
         return reviews, learned_sanitizers
 
     def review_attack_surface(self, attack_surface, max_endpoints=20):
@@ -246,6 +313,8 @@ class AIReviewer(object):
         return {
             "enabled": True,
             "model": self.model,
+            "llm_calls": self.calls_made,
+            "cache_hits": self.cache_hits,
             "finding_reviews": finding_reviews,
             "auth_issues": auth_issues,
             "learned_sanitizers": learned,

@@ -14,6 +14,7 @@ Combines Precisa's deterministic static foundation with CodeScan-Artex-grade dee
 """
 import json
 import os
+import time
 import urllib.request
 
 from precisa.ai_review import DEFAULT_BASE_URL, DEFAULT_MODEL, _extract_json_obj, save_learned_rules
@@ -73,7 +74,8 @@ class ExplorationGraph(object):
 
 class DeepAuditor(object):
     def __init__(self, base_url=None, api_key=None, model=None, max_explorer_steps=10,
-                 max_reviewer_steps=5, cfr_jar=None, m2_dir=None, timeout=45, transport=None):
+                 max_reviewer_steps=5, max_llm_calls=60, max_retries=3, cfr_jar=None, m2_dir=None,
+                 timeout=45, transport=None):
         self.base_url = (
             base_url
             or os.environ.get("PRECISA_AI_BASE_URL")
@@ -90,6 +92,9 @@ class DeepAuditor(object):
         self.model = model or os.environ.get("PRECISA_AI_MODEL") or DEFAULT_MODEL
         self.max_explorer_steps = max(1, int(max_explorer_steps))
         self.max_reviewer_steps = max(1, int(max_reviewer_steps))
+        self.max_llm_calls = max(1, int(max_llm_calls))
+        self.max_retries = max(1, int(max_retries))
+        self.llm_calls = 0
         self.cfr_jar = cfr_jar
         self.m2_dir = m2_dir
         self.timeout = timeout
@@ -104,6 +109,9 @@ class DeepAuditor(object):
         return ("localhost" in low) or ("127.0.0.1" in low)
 
     def _call_llm(self, messages, use_tools=True):
+        if self.llm_calls >= self.max_llm_calls:
+            raise RuntimeError("Deep audit LLM call budget exceeded (%d calls)" % self.max_llm_calls)
+        self.llm_calls += 1
         payload = {
             "model": self.model,
             "temperature": 0.0,
@@ -119,19 +127,28 @@ class DeepAuditor(object):
         url = self.base_url + "/chat/completions"
         headers = {
             "Content-Type": "application/json",
-            "User-Agent": "precisa-deep-audit/0.3",
+            "User-Agent": "precisa-deep-audit/0.4",
         }
         if self.api_key:
             headers["Authorization"] = "Bearer %s" % self.api_key
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            method="POST",
-            headers=headers,
-        )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8", errors="replace"))
-        return body.get("choices", [{}])[0].get("message", {})
+
+        last_err = None
+        for attempt in range(self.max_retries):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    method="POST",
+                    headers=headers,
+                )
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                return body.get("choices", [{}])[0].get("message", {})
+            except Exception as e:
+                last_err = e
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(4.0, 0.5 * (2 ** attempt)))
+        raise last_err
 
     def _run_react_loop(self, system_prompt, user_prompt, toolbox, graph, parent_node_id, max_steps, agent_role):
         messages = [
@@ -358,6 +375,7 @@ class DeepAuditor(object):
         return {
             "enabled": True,
             "model": self.model,
+            "llm_calls": self.llm_calls,
             "explorer_steps": exp_steps,
             "reviewer_steps": total_rev_steps,
             "confirmed": confirmed,

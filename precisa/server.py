@@ -2,13 +2,17 @@
 import json
 import os
 import tempfile
+import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from precisa import __version__
 from precisa.ai_review import AIReviewer
 from precisa.analyzer import ProjectAnalyzer
+from precisa.baseline import diff_against_baseline, load_baseline, save_baseline
 from precisa.deep_audit import DeepAuditor
+from precisa.integrations import build_n8n_event, send_n8n_webhook
 from precisa.languages import get_supported_languages, normalize_language_name
 from precisa.rules import RULES
 from precisa.sarif import to_sarif
@@ -36,6 +40,72 @@ def _safe_resolve_under(base_dir, requested_path):
 
 def make_handler(scan_root):
     scan_root_real = os.path.realpath(scan_root)
+    jobs_lock = threading.Lock()
+    jobs_store = {}  # job_id -> dict
+
+    def _run_async_job(job_id, cfg):
+        with jobs_lock:
+            jobs_store[job_id]["status"] = "running"
+            jobs_store[job_id]["started_ms"] = int(time.time() * 1000)
+        try:
+            rel = str(cfg.get("path", "."))
+            target = _safe_resolve_under(scan_root_real, rel)
+            base = target if os.path.isdir(target) else os.path.dirname(target)
+            pa = ProjectAnalyzer(audit=bool(cfg.get("audit", False)), languages=cfg.get("languages"))
+            res = pa.scan_path(target)
+
+            diff = None
+            mode = str(cfg.get("mode", "full"))
+            if cfg.get("baseline"):
+                mode = "incremental"
+                bpath = _safe_resolve_under(scan_root_real, str(cfg["baseline"])) if os.path.exists(
+                    os.path.join(scan_root_real, str(cfg["baseline"]).lstrip("/"))
+                ) else None
+                base_fps = load_baseline(bpath) if bpath else set()
+                diff = diff_against_baseline(res["findings"], base_fps)
+            if cfg.get("save_baseline"):
+                sb = os.path.realpath(os.path.join(scan_root_real, str(cfg["save_baseline"]).lstrip("/")))
+                if sb.startswith(scan_root_real + os.sep):
+                    save_baseline(sb, res["findings"], base_dir=base)
+
+            ai_rep = None
+            deep_rep = None
+            if bool(cfg.get("deep_audit", False)):
+                deep_rep = DeepAuditor(
+                    base_url=cfg.get("ai_base_url"),
+                    model=cfg.get("ai_model"),
+                    max_explorer_steps=int(cfg.get("deep_steps", 10)),
+                    cfr_jar=cfg.get("cfr_jar"),
+                ).run_deep_audit(base, res)
+            elif bool(cfg.get("ai_review", False)):
+                ai_rep = AIReviewer(
+                    base_url=cfg.get("ai_base_url"),
+                    model=cfg.get("ai_model"),
+                ).run_full_review(res)
+
+            event = build_n8n_event(
+                "scan.completed", res, scan_mode=mode, diff=diff,
+                ai_report=ai_rep, deep_report=deep_rep, meta=cfg.get("meta"),
+            )
+            cb_status = None
+            if cfg.get("callback_url"):
+                try:
+                    cb_status = send_n8n_webhook(
+                        cfg["callback_url"], event, secret=cfg.get("callback_secret")
+                    )
+                except Exception as cb_err:
+                    cb_status = {"error": str(cb_err)}
+
+            with jobs_lock:
+                jobs_store[job_id]["status"] = "completed"
+                jobs_store[job_id]["finished_ms"] = int(time.time() * 1000)
+                jobs_store[job_id]["result"] = event
+                jobs_store[job_id]["callback_status"] = cb_status
+        except Exception as e:
+            with jobs_lock:
+                jobs_store[job_id]["status"] = "failed"
+                jobs_store[job_id]["finished_ms"] = int(time.time() * 1000)
+                jobs_store[job_id]["error"] = str(e)
 
     class PrecisaHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -84,12 +154,44 @@ def make_handler(scan_root):
             if path == "/api/rules":
                 self._send_json(200, {"rules": RULES})
                 return
+            if path == "/api/jobs":
+                with jobs_lock:
+                    summary_list = [
+                        {k: v for k, v in j.items() if k != "result"}
+                        for j in list(jobs_store.values())[-50:]
+                    ]
+                self._send_json(200, {"jobs": summary_list})
+                return
+            if path.startswith("/api/jobs/"):
+                jid = path[len("/api/jobs/"):].strip("/")
+                with jobs_lock:
+                    job = jobs_store.get(jid)
+                if job is None:
+                    self._send_json(404, {"error": "job not found"})
+                else:
+                    self._send_json(200, job)
+                return
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
             try:
                 body = self._read_json()
+                if path == "/api/jobs":
+                    jid = uuid.uuid4().hex[:12]
+                    with jobs_lock:
+                        jobs_store[jid] = {
+                            "job_id": jid,
+                            "status": "queued",
+                            "created_ms": int(time.time() * 1000),
+                            "target": str(body.get("path", ".")),
+                            "mode": str(body.get("mode", "full")),
+                        }
+                    t = threading.Thread(target=_run_async_job, args=(jid, body), daemon=True)
+                    t.start()
+                    self._send_json(202, {"job_id": jid, "status": "queued", "poll_url": "/api/jobs/" + jid})
+                    return
+
                 if path == "/api/scan/code":
                     code = body.get("code", "")
                     if not isinstance(code, str) or not code.strip():

@@ -386,16 +386,28 @@ function renderResults() {
   if (curResTab === "findings") {
     pane.innerHTML = list.map(f => {
       const sevCls = f.severity === "critical" ? "b-crit" : (f.severity === "high" ? "b-high" : "b-med");
-      const traceHtml = (f.trace || []).map(s => `<div class="trace-step">→ ${esc(s.file.split("/").pop())}:${s.line}  ${esc(s.step)}</div>`).join("");
+      const epHtml = f.entrypoint
+        ? `<div style="font-size:12px;color:#A5B4FC;margin:6px 0">入口端点：<code>${esc(f.entrypoint.http_method)} ${esc(f.entrypoint.path)}</code> · 鉴权：<code>${esc(f.entrypoint.auth_level)}</code></div>`
+        : "";
+      const stackHtml = (f.call_stack && f.call_stack.length)
+        ? f.call_stack.map(fr => {
+            const snip = fr.context && fr.context.snippet ? `<pre class="code-line" style="margin:4px 0 8px">${esc(fr.context.snippet)}</pre>` : "";
+            return `<details style="margin:4px 0" ${fr.role === "sink" ? "open" : ""}>
+              <summary class="trace-step" style="cursor:pointer">#${fr.frame} [${esc(fr.role)}] ${esc(fr.file)}:${fr.line} (${esc(fr.symbol)}) — ${esc(fr.step)}</summary>
+              ${snip}
+            </details>`;
+          }).join("")
+        : (f.trace || []).map(s => `<div class="trace-step">→ ${esc(s.file.split("/").pop())}:${s.line}  ${esc(s.step)}</div>`).join("");
       const proofs = Object.keys(f.proof || {}).map(k => `<span class="proof-chip">✓ ${esc(k)}</span>`).join("");
       return `<div class="finding sev-${esc(f.severity)}">
         <div class="f-top">
           <div><span class="badge ${sevCls}">${esc(f.rule_id)}</span> <span class="badge b-cwe">${esc(f.cwe)}</span> <strong>${esc(f.title)}</strong></div>
-          <span style="font-size:12px;color:var(--muted)">${esc(f.file.split("/").pop())}:${f.line}</span>
+          <span style="font-size:12px;color:var(--muted)">${esc(f.file.split("/").pop())}:${f.line} · fp:${esc((f.fingerprint || "").slice(0,8))}</span>
         </div>
+        ${epHtml}
         ${f.code ? `<div class="code-line">${esc(f.code)}</div>` : ""}
         <div class="proof-grid">${proofs}</div>
-        <div class="trace">${traceHtml}</div>
+        <div class="trace">${stackHtml}</div>
         <div style="font-size:12px;color:#93C5FD;margin-top:8px">修复建议：${esc(f.help)}</div>
       </div>`;
     }).join("");

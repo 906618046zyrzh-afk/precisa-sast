@@ -6,10 +6,19 @@ import zipfile
 
 from precisa.ai_review import AIReviewer
 from precisa.analyzer import ProjectAnalyzer
+from precisa.baseline import diff_against_baseline, load_baseline, save_baseline
 from precisa.cli import main as cli_main
 from precisa.daemon import SecuritySentinel, init_ci
 from precisa.deep_audit import DeepAuditor
 from precisa.deep_tools import DeepToolbox
+from precisa.integrations import (
+    GitLabClient,
+    JiraCloudClient,
+    build_n8n_event,
+    send_n8n_webhook,
+    to_gitlab_sast,
+    to_junit_xml,
+)
 from precisa.sarif import to_sarif
 from precisa.server import _safe_resolve_under, make_handler
 
@@ -483,6 +492,140 @@ class TestPrecisaEngine(unittest.TestCase):
             self.assertEqual(deep["confirmed"][0]["cwe"], "CWE-639")
             node_kinds = {n["kind"] for n in deep["exploration_graph"]["nodes"]}
             self.assertEqual(node_kinds, {"goal", "tool_call", "candidate", "verdict"})
+
+    def test_full_chain_evidence_baseline_and_enterprise_integrations(self):
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, ".git", "hooks"))
+            svc_path = os.path.join(td, "PayService.java")
+            ctrl_path = os.path.join(td, "PayController.java")
+            with open(svc_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "import java.sql.*;\n"
+                    "public class PayService {\n"
+                    "    private Connection conn;\n"
+                    "    public void queryOrder(String orderNo) throws Exception {\n"
+                    "        Statement st = conn.createStatement();\n"
+                    "        st.executeQuery(\"SELECT * FROM pay WHERE no = '\" + orderNo + \"'\");\n"
+                    "    }\n"
+                    "}\n"
+                )
+            with open(ctrl_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.web.bind.annotation.*;\n"
+                    "@RestController\n"
+                    "@RequestMapping(\"/api/pay\")\n"
+                    "public class PayController {\n"
+                    "    private final PayService payService;\n"
+                    "    @GetMapping(\"/detail\")\n"
+                    "    public void detail(@RequestParam String no) throws Exception {\n"
+                    "        payService.queryOrder(no);\n"
+                    "    }\n"
+                    "}\n"
+                )
+
+            res = ProjectAnalyzer().scan_path(td)
+            self.assertEqual(len(res["findings"]), 1)
+            f0 = res["findings"][0]
+            # 1) Full-chain evidence: fingerprint + entrypoint + multi-frame call_stack + code context
+            self.assertTrue(len(f0.fingerprint) == 20)
+            self.assertIsNotNone(f0.entrypoint)
+            self.assertEqual(f0.entrypoint["path"], "/api/pay/detail")
+            self.assertGreaterEqual(len(f0.call_stack), 2)
+            self.assertEqual(f0.call_stack[0]["role"], "source")
+            self.assertEqual(f0.call_stack[-1]["role"], "sink")
+            self.assertIn(">>", f0.call_stack[-1]["context"]["snippet"])
+
+            # 2) GitLab SAST v15 + Jenkins JUnit XML + init-ci --gitlab --jenkins
+            gl_report = to_gitlab_sast(res["findings"], base_dir=td)
+            self.assertEqual(gl_report["version"], "15.0.7")
+            self.assertEqual(len(gl_report["vulnerabilities"]), 1)
+            junit_xml = to_junit_xml(res["findings"], files_scanned=2, base_dir=td)
+            self.assertIn('failures="1"', junit_xml)
+            self.assertIn("Full Call Stack:", junit_xml)
+            created_ci = init_ci(td, install_hook=False, install_github_actions=False,
+                                 install_gitlab=True, install_jenkins=True)
+            self.assertEqual(len(created_ci), 2)
+            self.assertTrue(os.path.exists(os.path.join(td, ".gitlab-ci.yml")))
+            self.assertTrue(os.path.exists(os.path.join(td, "Jenkinsfile")))
+
+            # 3) Incremental baseline diff: save baseline -> re-scan passes with 0 new!
+            bpath = os.path.join(td, ".precisa-baseline.json")
+            save_baseline(bpath, res["findings"], base_dir=td)
+            diff0 = diff_against_baseline(res["findings"], load_baseline(bpath))
+            self.assertEqual(len(diff0["new_findings"]), 0)
+            self.assertEqual(len(diff0["existing_findings"]), 1)
+            rc_inc = cli_main(["scan", td, "--baseline", bpath, "--format", "gitlab",
+                               "--out", os.path.join(td, "gl.json")])
+            self.assertEqual(rc_inc, 0)
+
+            # 4) Offline GitLab MR dedup, Jira Cloud v3 ADF dedup, n8n HMAC webhook
+            class _Resp(object):
+                def __init__(self, payload):
+                    self._raw = json.dumps(payload).encode("utf-8")
+                    self.status = 200
+                def read(self): return self._raw
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+
+            gl_notes = []
+            def gl_opener(req, timeout=15):
+                if req.get_method() == "GET":
+                    return _Resp(gl_notes)
+                body = json.loads(req.data.decode("utf-8"))
+                gl_notes.append({"id": 99, "body": body["body"]})
+                return _Resp({"id": 99})
+
+            gl = GitLabClient("http://gitlab.local", "tok", opener=gl_opener)
+            r_gl1 = gl.post_mr_report("42", "7", res["findings"], base_dir=td)
+            r_gl2 = gl.post_mr_report("42", "7", res["findings"], base_dir=td)
+            self.assertTrue(r_gl1["posted"])
+            self.assertFalse(r_gl2["posted"])
+
+            jira_issues = {}
+            def jira_opener(req, timeout=15):
+                url = req.full_url
+                body = json.loads(req.data.decode("utf-8"))
+                if "/search/jql" in url:
+                    for fp_k, ikey in jira_issues.items():
+                        if fp_k in body["jql"]:
+                            return _Resp({"issues": [{"key": ikey}]})
+                    return _Resp({"issues": []})
+                if url.endswith("/issue"):
+                    ikey = "SEC-%d" % (len(jira_issues) + 1)
+                    for lbl in body["fields"]["labels"]:
+                        if lbl.startswith("precisa-fp-"):
+                            jira_issues[lbl] = ikey
+                    self.assertEqual(body["fields"]["description"]["type"], "doc")
+                    return _Resp({"key": ikey})
+                return _Resp({"ok": True})
+
+            jc = JiraCloudClient("https://fin.atlassian.net", "sec@fin.com", "api-tok", "SEC", opener=jira_opener)
+            j1 = jc.sync_findings(res["findings"], base_dir=td)
+            j2 = jc.sync_findings(res["findings"], base_dir=td)
+            self.assertEqual(len(j1["created"]), 1)
+            self.assertEqual(len(j2["skipped_duplicates"]), 1)
+
+            n8n_seen = []
+            def n8n_opener(req, timeout=15):
+                n8n_seen.append((req.get_header("X-precisa-signature"), json.loads(req.data.decode("utf-8"))))
+                return _Resp({"ok": True})
+            ev = build_n8n_event("scan.completed", res, scan_mode="full")
+            send_n8n_webhook("http://localhost:5678/webhook/precisa", ev, secret="s3cr3t", opener=n8n_opener)
+            self.assertTrue(n8n_seen[0][0].startswith("sha256="))
+            self.assertEqual(n8n_seen[0][1]["summary"]["total_findings"], 1)
+
+            # 5) AIReviewer local fingerprint cache hits on second run (0 extra LLM calls!)
+            cache_file = os.path.join(td, "ai_cache.json")
+            call_count = {"n": 0}
+            def cache_transport(_payload):
+                call_count["n"] += 1
+                return {"verdict": "confirmed", "adjusted_severity": "high", "reason": "Confirmed SQLi", "poc_sketch": "GET /api/pay/detail?no=1'"}
+            rv1 = AIReviewer(model="m1", cache_path=cache_file, transport=cache_transport)
+            rv1.review_findings(res["findings"])
+            rv2 = AIReviewer(model="m1", cache_path=cache_file, transport=cache_transport)
+            rv2.review_findings(res["findings"])
+            self.assertEqual(call_count["n"], 1)
+            self.assertEqual(rv2.cache_hits, 1)
 
 
 if __name__ == "__main__":
