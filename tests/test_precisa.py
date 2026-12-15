@@ -673,6 +673,121 @@ class TestPrecisaEngine(unittest.TestCase):
             self.assertTrue(any(lbl.startswith("precisa-fp-") for lbl in item["jira_labels"]))
             self.assertTrue(len(data["repo"]["commit"]) == 40)
 
+    def test_java_compiler_precision_const_switch_list_and_loop_break(self):
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "CompilerPrecision.java")
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(
+                    "import javax.servlet.http.*;\n"
+                    "import java.io.*;\n"
+                    "import java.util.*;\n"
+                    "public class CompilerPrecision extends HttpServlet {\n"
+                    "    protected void doPost(HttpServletRequest req, HttpServletResponse resp) throws Exception {\n"
+                    "        String param = \"default\";\n"
+                    "        Cookie[] cookies = req.getCookies();\n"
+                    "        if (cookies != null) {\n"
+                    "            for (Cookie c : cookies) {\n"
+                    "                if (c.getName().equals(\"token\")) {\n"
+                    "                    param = c.getValue();\n"
+                    "                    break;\n"
+                    "                }\n"
+                    "            }\n"
+                    "        }\n"
+                    "        // 1) Constant arithmetic condition -> safe constant branch (294 - 106 = 188 > 150)\n"
+                    "        int num = 106;\n"
+                    "        String safeVal = (7 * 42) - num > 150 ? \"safe.txt\" : param;\n"
+                    "        new FileInputStream(new File(\"/tmp/\", safeVal));\n"
+                    "        // 2) Constant switch(guess.charAt(1)) -> safe case 'B'\n"
+                    "        String bar;\n"
+                    "        String guess = \"ABC\";\n"
+                    "        switch (guess.charAt(1)) {\n"
+                    "            case 'A': bar = param; break;\n"
+                    "            case 'B': bar = \"bob\"; break;\n"
+                    "            default: bar = param; break;\n"
+                    "        }\n"
+                    "        new FileInputStream(new File(\"/tmp/\", bar));\n"
+                    "        // 3) Index-sensitive ArrayList: get(0) safe vs get(1) tainted\n"
+                    "        List<String> items = new ArrayList<>();\n"
+                    "        items.add(\"fixed\");\n"
+                    "        items.add(param);\n"
+                    "        new FileInputStream(new File(\"/tmp/\", items.get(0)));\n"
+                    "        new FileInputStream(new File(\"/tmp/\", items.get(1)));\n"
+                    "        // 4) ProcessBuilder.command(argList) with shell\n"
+                    "        List<String> cmds = new ArrayList<>();\n"
+                    "        cmds.add(\"sh\");\n"
+                    "        cmds.add(\"-c\");\n"
+                    "        cmds.add(\"id \" + param);\n"
+                    "        new ProcessBuilder().command(cmds);\n"
+                    "    }\n"
+                    "}\n"
+                )
+            res = ProjectAnalyzer(languages=["java"]).scan_path(fp)
+            hits = [(x.rule_id, x.line) for x in res["findings"]]
+            self.assertEqual(hits, [("JAVA-PATH", 34), ("JAVA-CMDI", 40)])
+
+    def test_fullstack_frontend_gateway_backend_lineage_and_mermaid(self):
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "frontend"))
+            os.makedirs(os.path.join(td, "gateway"))
+            os.makedirs(os.path.join(td, "backend"))
+            with open(os.path.join(td, "frontend", "App.vue"), "w", encoding="utf-8") as f:
+                f.write(
+                    "<script>\n"
+                    "export function loadOrder(no) {\n"
+                    "  return axios.get('/gw/pay/detail', { params: { no } });\n"
+                    "}\n"
+                    "</script>\n"
+                )
+            with open(os.path.join(td, "gateway", "application.yml"), "w", encoding="utf-8") as f:
+                f.write(
+                    "spring:\n"
+                    "  cloud:\n"
+                    "    gateway:\n"
+                    "      routes:\n"
+                    "        - id: pay-service\n"
+                    "          uri: lb://pay-service\n"
+                    "          predicates:\n"
+                    "            - Path=/gw/**\n"
+                    "          filters:\n"
+                    "            - StripPrefix=1\n"
+                )
+            with open(os.path.join(td, "backend", "PayService.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import java.sql.*;\n"
+                    "public class PayService {\n"
+                    "    private Connection conn;\n"
+                    "    public void queryOrder(String orderNo) throws Exception {\n"
+                    "        conn.createStatement().executeQuery(\"SELECT * FROM pay WHERE no = '\" + orderNo + \"'\");\n"
+                    "    }\n"
+                    "}\n"
+                )
+            with open(os.path.join(td, "backend", "PayController.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.web.bind.annotation.*;\n"
+                    "@RestController\n"
+                    "@RequestMapping(\"/pay\")\n"
+                    "public class PayController {\n"
+                    "    private final PayService payService;\n"
+                    "    @GetMapping(\"/detail\")\n"
+                    "    public void detail(@RequestParam String no) throws Exception {\n"
+                    "        payService.queryOrder(no);\n"
+                    "    }\n"
+                    "}\n"
+                )
+            res = ProjectAnalyzer().scan_path(td)
+            self.assertEqual(len(res["findings"]), 1)
+            f0 = res["findings"][0]
+            layers = [n["layer"] for n in f0.full_stack_chain["nodes"]]
+            self.assertEqual(layers[0], "frontend")
+            self.assertEqual(layers[1], "gateway")
+            self.assertEqual(layers[2], "entrypoint")
+            self.assertEqual(layers[-1], "sink")
+            self.assertIn("flowchart LR", f0.mermaid_graph)
+            vc = f0.verification_contract
+            self.assertEqual(vc["external_url"], "/gw/pay/detail")
+            self.assertEqual(vc["gateway_route"], "pay-service")
+            self.assertIn("<UNTRUSTED_INPUT>", vc["safe_request_skeleton"])
+
 
 if __name__ == "__main__":
     unittest.main()

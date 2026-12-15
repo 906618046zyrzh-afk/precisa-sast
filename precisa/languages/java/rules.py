@@ -144,8 +144,8 @@ WEB_RESPONSE_TYPES = {
 }
 
 REQUEST_SOURCE_METHODS = {
-    "getParameter", "getParameterValues", "getParameterMap",
-    "getHeader", "getHeaders", "getCookies", "getQueryString",
+    "getParameter", "getParameterValues", "getParameterMap", "getParameterNames",
+    "getHeader", "getHeaders", "getHeaderNames", "getCookies", "getQueryString",
     "getPathInfo", "getRequestURI", "getRequestURL",
     "getInputStream", "getReader", "getBody", "getQueryParams",
     "getPart", "getParts", "getRemoteHost",
@@ -193,11 +193,12 @@ JAVA_RECEIVER_PROPAGATORS = {
     "trim", "strip", "stripLeading", "stripTrailing", "toLowerCase", "toUpperCase",
     "substring", "subSequence", "replace", "replaceAll", "replaceFirst",
     "toString", "getBytes", "toCharArray", "intern", "concat", "split",
-    "get", "getOrDefault", "remove", "first", "last", "next", "nextLine",
+    "get", "getOrDefault", "remove", "first", "last", "next", "nextLine", "nextElement",
     "readLine", "readAllBytes", "toPath", "toFile", "toAbsolutePath", "normalize",
     "toCanonicalPath", "getCanonicalPath", "getAbsolutePath", "getPath",
     "resolve", "getValue", "getOriginalFilename", "getName", "asText",
-    "orElse", "orElseGet", "orElseThrow", "map", "flatMap",
+    "orElse", "orElseGet", "orElseThrow", "map", "flatMap", "getProperty",
+    "getParameterNames", "getHeaderNames", "values", "keySet", "entrySet",
 }
 
 # Methods whose arguments propagate taint into the result (in addition to receiver)

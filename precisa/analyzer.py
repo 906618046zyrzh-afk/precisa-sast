@@ -13,6 +13,7 @@ from collections import namedtuple
 
 from precisa.custom_rules import CustomRulesRegistry
 from precisa.evidence import enrich_finding_evidence
+from precisa.fullstack import build_fullstack_topology
 from precisa.languages import (
     collect_source_files,
     get_language_backend,
@@ -434,7 +435,7 @@ class ProjectAnalyzer(object):
             s for s in sorted(all_suppressed.values(), key=lambda x: (x.file, x.line, x.col, x.rule_id))
             if (s.rule_id, s.file, s.line) not in finding_locs
         ]
-        return {
+        result = {
             "files_scanned": files_scanned,
             "files_by_language": files_by_language,
             "parse_errors": all_parse_errors,
@@ -442,6 +443,8 @@ class ProjectAnalyzer(object):
             "suppressed": suppressed_list,
             "attack_surface": all_surface,
         }
+        result["fullstack_topology"] = build_fullstack_topology(root_dir, result)
+        return result
 
     def _initial_func_env(self, fi, symbolic_params=True):
         mi = fi.mod

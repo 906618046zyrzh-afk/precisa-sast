@@ -43,11 +43,14 @@ class Finding(object):
         self.source_origin = source_origin
         self.trace = list(trace)
         self.proof = proof_summary
-        # Populated by precisa.evidence.enrich_finding_evidence
+        # Populated by precisa.evidence.enrich_finding_evidence & precisa.fullstack
         self.fingerprint = ""
         self.entrypoint = None
         self.call_stack = []
         self.sink_context = None
+        self.full_stack_chain = None
+        self.mermaid_graph = ""
+        self.verification_contract = None
 
     def key(self):
         return (self.rule_id, self.file, self.line, self.col, self.sink_name)
@@ -84,6 +87,12 @@ class Finding(object):
             out["call_stack"] = self.call_stack
         if self.sink_context:
             out["sink_context"] = self.sink_context
+        if self.full_stack_chain:
+            out["full_stack_chain"] = self.full_stack_chain
+        if self.mermaid_graph:
+            out["mermaid_graph"] = self.mermaid_graph
+        if self.verification_contract:
+            out["verification_contract"] = self.verification_contract
         return out
 
 

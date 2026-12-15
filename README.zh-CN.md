@@ -34,7 +34,7 @@
 - **极致轻量、零外部依赖**：纯 Python 3.9+ 标准库实现，免编译、免数据库、支持完全离线内网与金融隔离环境开箱即用。
 - **多语言可插拔内核**：内置 **Python**、**Java**（含 MyBatis XML/注解 `${}` vs `#{}`、DTO/Lombok getter-setter、`Interface → Impl` 多态、XXE 加固识别、静态 HTTP 攻击面测绘与 JAR 按需反编译）、**JavaScript** 与 **TypeScript** 完整引擎。
 - **一机三档，轻重自如**：日常 MR/PR 门禁 0 Token 毫秒级出结果；发版前或夜间全量一键开启 AI 对抗复核与双 Agent 深挖。
-- **商业级全链路证据复原**：自动生成 20 位 SHA-256 稳定指纹、关联 HTTP 路由与鉴权级别、逐帧还原调用栈与前后源码上下文。
+- **商业级全链路证据与跨层溯源**：自动生成 20 位 SHA-256 稳定指纹、关联 **前端请求（Vue/React/TS）→ 网关路由（Spring Cloud Gateway / Zuul / Nginx）→ 后端 Controller → Service → Mapper/XML → 危险 Sink** 全栈调用链（含 Mermaid 与 Web UI 交互式 SVG 图谱）、±4 行高亮源码上下文与非武器化**安全验证契约**。
 - **企业 SecOps 一站式适配**：原生适配本地 **GitLab**（SAST v15 + MR 去重评论 + `.gitlab-ci.yml`）、本地 **Jenkins**（JUnit XML + `Jenkinsfile`）、本地 **n8n**（CLI `--git-url`/`--format n8n`/`--exit-zero` + 异步 `/api/jobs` + 可导入工作流）与 SaaS **Jira Cloud**（REST API v3 ADF + JQL 指纹去重）。
 
 ---
@@ -93,10 +93,15 @@ flowchart TD
 | **JavaScript / TypeScript** | 24 | 12 | 0 | 12 | 0 | **100%** | **100%** |
 | **合计** | **130** | **65** | **0** | **65** | **0** | **100.00%** | **100.00%** |
 
-### 真实代码库零误报实测
-- **Python 3.9 标准库核心模块（498 文件，耗时 5.0 s）**：**0 误报**，并自动跨 3 层函数复现真实历史漏洞 **CVE-2015-20107**（`mailcap.py:275`）。
-- **Precisa 自身源码（35 文件）**：**0 误报**。
-- **单元测试（`python3 -m unittest discover -s tests -v`）**：**15/15 全部通过**（耗时 `< 0.2 s`）。
+### 权威第三方靶场盲测与真实代码库零误报实测
+
+| 评测仓库 / 权威基准 | 规模 | 解析错误 | 耗时 | 实测表现 |
+|---|---|---:|---:|---|
+| **OWASP BenchmarkJava** (v1.2，`cmdi`/`xss`/`pathtraver`/`sqli`) | **2,740 个 Java 文件**（1,478 评测用例） | **0** | 24.48 s | **0.0% 误报率（0 误报）** · **40.8% TPR** · **40.8% Youden**（`cmdi` 50.0%, `xss` 45.9%, `pathtraver` 43.6%, `sqli` 30.5%） |
+| **JoyChou93/java-sec-code**（Spring Boot + MyBatis） | **80 文件** | **0** | 0.19 s | **检出 37 个真漏洞**（覆盖 8 大类，MyBatis `${}` 全中且 `#{}` 零误报）+ 133 个 HTTP 端点 |
+| **Spring PetClinic**（健康 Spring Boot 标杆） | **50 文件** | **0** | 0.09 s | **0 误报** + 17 个端点测绘 |
+| **Python 3.9 标准库核心模块** | **498 文件** | **0** | 5.00 s | **0 误报**，自动跨 3 层复现 **CVE-2015-20107**（`mailcap.py:275`） |
+| **Precisa 自身源码与测试集** | **36 文件** | **0** | < 0.2 s | **0 误报**，**17/17 单元测试全部通过** |
 
 ---
 

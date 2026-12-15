@@ -38,11 +38,12 @@ REVIEWER_SYSTEM_PROMPT = (
     "Your job is to CHALLENGE and try to REFUTE each candidate vulnerability by independently "
     "reading the code, interceptors, SecurityConfig, and helper classes using your read-only tools. "
     "Confirm ONLY if entry reachability, attacker control, and lack of effective guards are proven. "
+    "Do NOT generate weaponized exploit payloads; use safe placeholders like <UNTRUSTED_INPUT>. "
     "When finished verifying this candidate, reply with ONLY valid JSON: "
     "{\"verdict\": \"confirmed\"|\"refuted\"|\"inconclusive\", "
     "\"adjusted_severity\": \"critical\"|\"high\"|\"medium\"|\"low\"|\"info\", "
     "\"reason\": \"concise proof or refutation\", "
-    "\"poc_sketch\": \"concrete HTTP/CLI PoC if confirmed else ''\", "
+    "\"poc_sketch\": \"non-weaponized HTTP/CLI verification contract with <UNTRUSTED_INPUT> placeholder if confirmed else ''\", "
     "\"learned_sanitizer\": null or {\"name\": \"Class.method\", \"rules\": [\"JAVA-SQLI\"]}}."
 )
 

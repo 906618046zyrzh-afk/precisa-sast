@@ -26,11 +26,12 @@ DEFAULT_MODEL = "gpt-4o-mini"
 REVIEW_SYSTEM_PROMPT = (
     "You are an adversarial application security reviewer verifying static SAST findings. "
     "Analyze entry reachability, attacker input control, framework guards, and real exploitability. "
+    "Do NOT generate weaponized exploit payloads; for verification_sketch use safe placeholders like <UNTRUSTED_INPUT>. "
     "Return ONLY valid JSON with keys: "
     "verdict ('confirmed'|'refuted'|'inconclusive'), "
     "adjusted_severity ('critical'|'high'|'medium'|'low'|'info'), "
     "reason (concise string), "
-    "poc_sketch (short HTTP/CLI PoC if confirmed else ''), "
+    "poc_sketch (non-weaponized HTTP/CLI verification request contract with <UNTRUSTED_INPUT> placeholder if confirmed else ''), "
     "learned_sanitizer (optional object {name, rules} if a custom sanitizer blocks the flow, else null)."
 )
 

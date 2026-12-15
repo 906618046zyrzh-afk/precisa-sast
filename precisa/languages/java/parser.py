@@ -132,11 +132,19 @@ class TryStmt(Node):
         self.catches = list(catches)  # list of (var_name, Block)
         self.finally_body = finally_body
 
+class SwitchCase(Node):
+    def __init__(self, labels, body, is_default=False, line=1, col=1):
+        super(SwitchCase, self).__init__(line, col)
+        self.labels = list(labels)  # list of Expr
+        self.body = body            # Block
+        self.is_default = is_default
+
+
 class SwitchStmt(Node):
     def __init__(self, expr, cases, line=1, col=1):
         super(SwitchStmt, self).__init__(line, col)
         self.expr = expr
-        self.cases = list(cases)  # list of Block
+        self.cases = list(cases)  # list of SwitchCase
 
 class BreakStmt(Node):
     pass
@@ -1068,18 +1076,30 @@ class _JavaParser(object):
         self.match(")")
         cases = []
         if self.match("{"):
+            cur_labels = []
+            cur_default = False
             cur_stmts = []
+            cur_line = t.line
             while not self.at("EOF") and not self.at_val("}"):
                 if self.cur().value in ("case", "default"):
-                    if cur_stmts:
-                        cases.append(Block(cur_stmts, cur_stmts[0].line, cur_stmts[0].col))
+                    if cur_stmts or cur_labels or cur_default:
+                        cases.append(SwitchCase(cur_labels, Block(cur_stmts, cur_line, 1), cur_default, cur_line, 1))
+                        cur_labels = []
+                        cur_default = False
                         cur_stmts = []
-                    self.advance()
-                    while not self.at("EOF") and not self.at_val(":") and not self.at_val("->"):
-                        self.advance()
+                    ct = self.advance()
+                    cur_line = ct.line
+                    if ct.value == "default":
+                        cur_default = True
+                    else:
+                        cur_labels.append(self._parse_expr())
+                        while self.match(","):
+                            cur_labels.append(self._parse_expr())
                     if self.match("->"):
                         st = self._parse_stmt_as_block()
-                        cases.append(st)
+                        cases.append(SwitchCase(cur_labels, st, cur_default, cur_line, 1))
+                        cur_labels = []
+                        cur_default = False
                     else:
                         self.match(":")
                 else:
@@ -1092,8 +1112,8 @@ class _JavaParser(object):
                             cur_stmts.append(st)
                     if self.pos == before:
                         self.advance()
-            if cur_stmts:
-                cases.append(Block(cur_stmts, cur_stmts[0].line, cur_stmts[0].col))
+            if cur_stmts or cur_labels or cur_default:
+                cases.append(SwitchCase(cur_labels, Block(cur_stmts, cur_line, 1), cur_default, cur_line, 1))
             self.match("}")
         return SwitchStmt(expr, cases, t.line, t.col)
 

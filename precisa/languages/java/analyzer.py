@@ -53,13 +53,16 @@ class JavaFunctionSummary(object):
 class JavaEnv(object):
     """Path-sensitive abstract environment for Java methods."""
 
-    def __init__(self, vars_map=None, var_types=None, map_keys=None, request_vars=None, response_vars=None,
+    def __init__(self, vars_map=None, var_types=None, map_keys=None, list_elts=None, const_vals=None,
+                 request_vars=None, response_vars=None,
                  writer_vars=None, xxe_safe_vars=None, yaml_safe_vars=None,
                  default_typing_vars=None, xstream_safe_vars=None, spel_safe_ctx_vars=None,
                  pb_cmds=None, response_plain=False, reachable=True):
         self.vars = dict(vars_map or {})
         self.var_types = dict(var_types or {})
         self.map_keys = {k: dict(v) for k, v in (map_keys or {}).items()}
+        self.list_elts = {k: list(v) for k, v in (list_elts or {}).items()}
+        self.const_vals = dict(const_vals or {})
         self.request_vars = set(request_vars or ())
         self.response_vars = set(response_vars or ())
         self.writer_vars = set(writer_vars or ())
@@ -74,7 +77,8 @@ class JavaEnv(object):
 
     def clone(self):
         return JavaEnv(
-            self.vars, self.var_types, self.map_keys, self.request_vars, self.response_vars,
+            self.vars, self.var_types, self.map_keys, self.list_elts, self.const_vals,
+            self.request_vars, self.response_vars,
             self.writer_vars, self.xxe_safe_vars, self.yaml_safe_vars,
             self.default_typing_vars, self.xstream_safe_vars, self.spel_safe_ctx_vars,
             self.pb_cmds, self.response_plain, self.reachable,
@@ -121,12 +125,28 @@ class JavaEnv(object):
         for mk in mkeys:
             m1, m2 = e1.map_keys.get(mk, {}), e2.map_keys.get(mk, {})
             merged_maps[mk] = {sk: join([m1.get(sk, EMPTY), m2.get(sk, EMPTY)]) for sk in (set(m1) | set(m2))}
+        lkeys = set(e1.list_elts) | set(e2.list_elts)
+        merged_lists = {}
+        for lk in lkeys:
+            l1, l2 = e1.list_elts.get(lk, []), e2.list_elts.get(lk, [])
+            max_len = max(len(l1), len(l2))
+            merged_lists[lk] = [
+                join([l1[i] if i < len(l1) else EMPTY, l2[i] if i < len(l2) else EMPTY])
+                for i in range(max_len)
+            ]
+        merged_consts = {
+            k: e1.const_vals[k]
+            for k in (set(e1.const_vals) & set(e2.const_vals))
+            if e1.const_vals[k] == e2.const_vals[k] and type(e1.const_vals[k]) is type(e2.const_vals[k])
+        }
         merged_pb = dict(e1.pb_cmds)
         merged_pb.update(e2.pb_cmds)
         return JavaEnv(
             merged_vars,
             merged_types,
             merged_maps,
+            merged_lists,
+            merged_consts,
             e1.request_vars | e2.request_vars,
             e1.response_vars | e2.response_vars,
             e1.writer_vars | e2.writer_vars,
@@ -490,6 +510,7 @@ class _JavaMethodInterpreter(object):
         self.param_sinks = []
         self.findings = []
         self.suppressed = []
+        self._loop_exits = []
 
     def exec_block(self, block, env):
         if block is None:
@@ -512,6 +533,12 @@ class _JavaMethodInterpreter(object):
             stype = _simple_name(stmt.type_name)
             env.var_types[stmt.name] = stype
             av = self.eval_expr(stmt.init, env) if stmt.init is not None else EMPTY
+            if stmt.init is not None:
+                cval = self._eval_const(stmt.init, env)
+                if cval is not None:
+                    env.const_vals[stmt.name] = cval
+                else:
+                    env.const_vals.pop(stmt.name, None)
             if stype in JAVA_SAFE_TYPES and av.tainted:
                 av = av.cleanse((ALL,), "Java safe variable type `%s`" % stype, "type")
             step = _step(self.fp, stmt, "assigned to `%s`" % stmt.name)
@@ -535,11 +562,16 @@ class _JavaMethodInterpreter(object):
                 self.eval_expr(stmt.value, env)
             env.reachable = False
 
-        elif isinstance(stmt, (jp.BreakStmt, jp.ContinueStmt)):
+        elif isinstance(stmt, jp.BreakStmt):
+            if self._loop_exits:
+                self._loop_exits[-1].append(env.clone())
+            env.reachable = False
+
+        elif isinstance(stmt, jp.ContinueStmt):
             env.reachable = False
 
         elif isinstance(stmt, jp.IfStmt):
-            cbool = self._const_bool(stmt.test)
+            cbool = self._const_bool(stmt.test, env)
             if cbool is False:
                 if self.collect:
                     dead = env.clone()
@@ -575,9 +607,14 @@ class _JavaMethodInterpreter(object):
             if stype in JAVA_SAFE_TYPES and v_av.tainted:
                 v_av = v_av.cleanse((ALL,), "Java safe loop type `%s`" % stype, "type")
             b_env.set(stmt.var_name, v_av)
+            self._loop_exits.append([])
             self.exec_block(stmt.body, b_env)
-            b_env.reachable = True
-            self._copy_env(env, JavaEnv.join_envs(env, b_env))
+            exits = self._loop_exits.pop()
+            acc = JavaEnv.join_envs(env, b_env)
+            for ex in exits:
+                ex.reachable = True
+                acc = JavaEnv.join_envs(acc, ex)
+            self._copy_env(env, acc)
 
         elif isinstance(stmt, jp.ForStmt):
             b_env = env.clone()
@@ -591,12 +628,17 @@ class _JavaMethodInterpreter(object):
                     self.eval_expr(stmt.init, b_env)
             if stmt.test is not None:
                 self.eval_expr(stmt.test, b_env)
+            self._loop_exits.append([])
             self.exec_block(stmt.body, b_env)
-            b_env.reachable = True
-            self._copy_env(env, JavaEnv.join_envs(env, b_env))
+            exits = self._loop_exits.pop()
+            acc = JavaEnv.join_envs(env, b_env)
+            for ex in exits:
+                ex.reachable = True
+                acc = JavaEnv.join_envs(acc, ex)
+            self._copy_env(env, acc)
 
         elif isinstance(stmt, jp.WhileStmt):
-            cbool = self._const_bool(stmt.test)
+            cbool = self._const_bool(stmt.test, env)
             if cbool is False:
                 if self.collect:
                     dead = env.clone()
@@ -606,11 +648,15 @@ class _JavaMethodInterpreter(object):
             self.eval_expr(stmt.test, env)
             t_ref, f_ref = self._extract_guards(stmt.test, env)
             b_env = env.clone().apply_refinements(t_ref)
+            self._loop_exits.append([])
             self.exec_block(stmt.body, b_env)
-            b_env.reachable = True
-            merged = JavaEnv.join_envs(env, b_env)
-            merged.apply_refinements(f_ref)
-            self._copy_env(env, merged)
+            exits = self._loop_exits.pop()
+            acc = JavaEnv.join_envs(env, b_env)
+            for ex in exits:
+                ex.reachable = True
+                acc = JavaEnv.join_envs(acc, ex)
+            acc.apply_refinements(f_ref)
+            self._copy_env(env, acc)
 
         elif isinstance(stmt, jp.TryStmt):
             t_env = env.clone()
@@ -638,22 +684,66 @@ class _JavaMethodInterpreter(object):
 
         elif isinstance(stmt, jp.SwitchStmt):
             self.eval_expr(stmt.expr, env)
-            if stmt.cases:
-                c_envs = []
-                for cb in stmt.cases:
-                    ce = env.clone()
-                    self.exec_block(cb, ce)
-                    ce.reachable = True
-                    c_envs.append(ce)
-                acc = c_envs[0]
-                for ce in c_envs[1:]:
-                    acc = JavaEnv.join_envs(acc, ce)
-                self._copy_env(env, acc)
+            if not stmt.cases:
+                return
+            sw_val = self._eval_const(stmt.expr, env)
+            if sw_val is not None:
+                match_idx = None
+                default_idx = None
+                for idx, sc in enumerate(stmt.cases):
+                    if sc.is_default:
+                        default_idx = idx
+                    for lbl in sc.labels:
+                        lv = self._eval_const(lbl, env)
+                        if lv is not None and lv == sw_val:
+                            match_idx = idx
+                            break
+                    if match_idx is not None:
+                        break
+                start_idx = match_idx if match_idx is not None else default_idx
+                if start_idx is not None:
+                    self._loop_exits.append([])
+                    s_env = env.clone()
+                    for sc in stmt.cases[start_idx:]:
+                        if not s_env.reachable:
+                            break
+                        self.exec_block(sc.body, s_env)
+                    exits = self._loop_exits.pop()
+                    if exits:
+                        acc = exits[0]
+                        acc.reachable = True
+                        for ex in exits[1:]:
+                            ex.reachable = True
+                            acc = JavaEnv.join_envs(acc, ex)
+                        if s_env.reachable:
+                            acc = JavaEnv.join_envs(acc, s_env)
+                        self._copy_env(env, acc)
+                    else:
+                        self._copy_env(env, s_env)
+                return
+
+            c_envs = []
+            for sc in stmt.cases:
+                ce = env.clone()
+                self._loop_exits.append([])
+                self.exec_block(sc.body, ce)
+                exits = self._loop_exits.pop()
+                for ex in exits:
+                    ex.reachable = True
+                    ce = JavaEnv.join_envs(ce, ex) if ce.reachable else ex
+                ce.reachable = True
+                c_envs.append(ce)
+            acc = c_envs[0]
+            for ce in c_envs[1:]:
+                acc = JavaEnv.join_envs(acc, ce)
+            self._copy_env(env, acc)
 
     def _copy_env(self, dst, src):
         dst.vars = src.vars
         dst.var_types = src.var_types
         dst.map_keys = src.map_keys
+        dst.list_elts = src.list_elts
+        dst.const_vals = src.const_vals
         dst.request_vars = src.request_vars
         dst.response_vars = src.response_vars
         dst.writer_vars = src.writer_vars
@@ -696,6 +786,8 @@ class _JavaMethodInterpreter(object):
             if nt == "ProcessBuilder":
                 cmd_avs = self._extract_cmd_elements(init_expr.args, env)
                 env.pb_cmds[var_name] = cmd_avs
+            if nt in ("ArrayList", "LinkedList", "Vector", "CopyOnWriteArrayList"):
+                env.list_elts[var_name] = []
 
         if stype == "SimpleEvaluationContext":
             env.spel_safe_ctx_vars.add(var_name)
@@ -753,7 +845,7 @@ class _JavaMethodInterpreter(object):
         if isinstance(node, jp.UnaryOp):
             return self.eval_expr(node.operand, env)
         if isinstance(node, jp.TernaryExpr):
-            cbool = self._const_bool(node.test)
+            cbool = self._const_bool(node.test, env)
             if cbool is True:
                 return self.eval_expr(node.then_expr, env)
             if cbool is False:
@@ -776,8 +868,14 @@ class _JavaMethodInterpreter(object):
                 if node.op == "+=":
                     cur = env.get(node.target.name, self.cls.field_env)
                     res = concat([cur, rhs])
+                    env.const_vals.pop(node.target.name, None)
                 else:
                     res = rhs
+                    cval = self._eval_const(node.value, env)
+                    if cval is not None:
+                        env.const_vals[node.target.name] = cval
+                    else:
+                        env.const_vals.pop(node.target.name, None)
                 stype = env.var_types.get(node.target.name)
                 if stype in JAVA_SAFE_TYPES and res.tainted:
                     res = res.cleanse((ALL,), "Java safe variable type `%s`" % stype, "type")
@@ -836,8 +934,10 @@ class _JavaMethodInterpreter(object):
         if nt in ("URL", "URI", "StringReader", "BufferedReader", "InputStreamReader",
                   "ByteArrayInputStream", "ObjectInputStream", "XMLDecoder",
                   "StreamSource", "InputSource", "StringBuilder", "StringBuffer",
-                  "String", "ArrayList", "LinkedList"):
+                  "ArrayList", "LinkedList"):
             return join(arg_avs).step(_step(self.fp, node, "new %s(...)" % nt))
+        if nt == "String" and arg_avs:
+            return arg_avs[0].step(_step(self.fp, node, "new String(...)"))
 
         return join(arg_avs).without_const() if arg_avs else EMPTY
 
@@ -854,6 +954,8 @@ class _JavaMethodInterpreter(object):
             a0 = arg_nodes[0]
             if isinstance(a0, jp.NewExpr) and a0.array_elts is not None:
                 return [self.eval_expr(e, env) for e in a0.array_elts]
+            if isinstance(a0, jp.Ident) and a0.name in env.list_elts and env.list_elts[a0.name]:
+                return list(env.list_elts[a0.name])
             if isinstance(a0, jp.CallExpr) and isinstance(a0.callee, jp.MemberAccess):
                 if a0.callee.attr in ("asList", "of"):
                     return [self.eval_expr(e, env) for e in a0.args]
@@ -871,7 +973,9 @@ class _JavaMethodInterpreter(object):
         if prog.tainted:
             self._emit_sink("JAVA-CMDI", node, sink_name, prog, reachable=reachable)
             return
-        if prog.const is not None and prog.const.strip().lower() in JAVA_SHELLS:
+        if (prog.const is not None and prog.const.strip().lower() in JAVA_SHELLS) or (
+            prog.frags and any(fr.strip().lower() in JAVA_SHELLS for fr in prog.frags)
+        ):
             self._emit_sink("JAVA-CMDI", node, sink_name, rest, reachable=reachable)
             return
         if rest.tainted:
@@ -1056,7 +1160,12 @@ class _JavaMethodInterpreter(object):
                     return EMPTY
 
             # ProcessBuilder.command(...)
-            if mname == "command" and arg_avs and (recv_type == "ProcessBuilder" or (recv_name and recv_name in env.pb_cmds)):
+            is_pb_recv = (
+                recv_type == "ProcessBuilder"
+                or (recv_name and recv_name in env.pb_cmds)
+                or (isinstance(recv_node, jp.NewExpr) and _simple_name(recv_node.type_name) == "ProcessBuilder")
+            )
+            if mname == "command" and arg_avs and is_pb_recv:
                 cmd_avs = self._extract_cmd_elements(node.args, env)
                 if recv_name:
                     env.pb_cmds[recv_name] = cmd_avs
@@ -1136,9 +1245,11 @@ class _JavaMethodInterpreter(object):
                 self._emit_sink("JAVA-SSTI", node, "TemplateEngine.process", arg_avs[0], reachable=reachable)
                 return EMPTY
 
-            # File.delete()
-            if mname == "delete" and not arg_avs and (recv_type == "File" or (recv_name and "file" in recv_name.lower())):
-                self._emit_sink("JAVA-PATH", node, "File.delete", recv_av, reachable=reachable)
+            # File.delete / exists / createNewFile / mkdir / mkdirs
+            if mname in ("delete", "exists", "createNewFile", "mkdir", "mkdirs") and not arg_avs and (
+                recv_type == "File" or (recv_name and "file" in recv_name.lower())
+            ):
+                self._emit_sink("JAVA-PATH", node, "File.%s" % mname, recv_av, reachable=reachable)
                 return EMPTY
 
             # Method-level sanitizers: path.getFileName(), encoder.encodeForHTML(x), policy.sanitize(x)
@@ -1147,17 +1258,38 @@ class _JavaMethodInterpreter(object):
                 base_av = join(arg_avs) if arg_avs else recv_av
                 return base_av.cleanse(cats, "sanitized by `.%s()`" % mname, "sanitizer")
 
-            # Field-sensitive Map put/get: map.put("keyA", tainted) / map.get("keyA")
-            if mname == "put" and len(arg_avs) >= 2 and recv_name:
+            # Index-sensitive List/ArrayList tracking: add(v) / add(i, v) / remove(i) / get(i)
+            if mname == "add" and recv_name and recv_name in env.list_elts and arg_avs:
+                if len(arg_avs) == 1:
+                    env.list_elts[recv_name].append(arg_avs[0])
+                elif len(arg_avs) >= 2:
+                    idx_val = self._eval_const(node.args[0], env)
+                    if isinstance(idx_val, int) and 0 <= idx_val <= len(env.list_elts[recv_name]):
+                        env.list_elts[recv_name].insert(idx_val, arg_avs[1])
+                    else:
+                        env.list_elts[recv_name].append(arg_avs[1])
+                env.set(recv_name, join([recv_av, arg_avs[-1]]).without_const())
+                return EMPTY
+            if mname == "remove" and recv_name and recv_name in env.list_elts and arg_avs:
+                idx_val = self._eval_const(node.args[0], env)
+                if isinstance(idx_val, int) and 0 <= idx_val < len(env.list_elts[recv_name]):
+                    return env.list_elts[recv_name].pop(idx_val)
+            if mname == "get" and recv_name and recv_name in env.list_elts and len(arg_avs) == 1:
+                idx_val = self._eval_const(node.args[0], env)
+                if isinstance(idx_val, int) and 0 <= idx_val < len(env.list_elts[recv_name]):
+                    return env.list_elts[recv_name][idx_val]
+
+            # Field-sensitive Map / Properties put/get/setProperty/getProperty
+            if mname in ("put", "setProperty") and len(arg_avs) >= 2 and recv_name:
                 if arg_avs[0].const is not None:
                     env.map_keys.setdefault(recv_name, {})[arg_avs[0].const] = arg_avs[1]
                 env.set(recv_name, join([recv_av, arg_avs[1]]).without_const())
                 return EMPTY
-            if mname in ("get", "getOrDefault") and arg_avs and recv_name and recv_name in env.map_keys:
+            if mname in ("get", "getOrDefault", "getProperty") and arg_avs and recv_name and recv_name in env.map_keys:
                 if arg_avs[0].const is not None:
                     if arg_avs[0].const in env.map_keys[recv_name]:
                         return env.map_keys[recv_name][arg_avs[0].const]
-                    return arg_avs[1] if (mname == "getOrDefault" and len(arg_avs) >= 2) else EMPTY
+                    return arg_avs[1] if (mname in ("getOrDefault", "getProperty") and len(arg_avs) >= 2) else EMPTY
 
             # StringBuilder / StringBuffer .append(x) mutator!
             if mname == "append" and arg_avs:
@@ -1350,11 +1482,135 @@ class _JavaMethodInterpreter(object):
         self.suppressed.extend(s_list)
 
     # ------------------------------------------------------------------ guards & helpers
-    def _const_bool(self, node):
+    def _parse_num_lit(self, raw):
+        s = str(raw).strip().rstrip("lLfFdD").replace("_", "")
+        if not s:
+            return None
+        try:
+            if s.lower().startswith("0x"):
+                return int(s, 16)
+            if s.lower().startswith("0b"):
+                return int(s, 2)
+            if "." in s or "e" in s.lower():
+                return float(s)
+            return int(s)
+        except ValueError:
+            return None
+
+    def _eval_const(self, node, env):
+        """Evaluate compile-time Java scalar constants (int/float/bool/char/String)."""
+        if node is None:
+            return None
+        if isinstance(node, jp.Literal):
+            if node.lit_kind in ("bool", "char", "str"):
+                return node.value
+            if node.lit_kind == "num":
+                return self._parse_num_lit(node.value)
+            return None
+        if isinstance(node, jp.Ident):
+            if node.name in env.const_vals:
+                return env.const_vals[node.name]
+            av = env.get(node.name, self.cls.field_env)
+            if av.const is not None and not av.tainted:
+                return av.const
+            return None
+        if isinstance(node, jp.UnaryOp):
+            v = self._eval_const(node.operand, env)
+            if v is None:
+                return None
+            if node.op == "-" and isinstance(v, (int, float)):
+                return -v
+            if node.op == "+" and isinstance(v, (int, float)):
+                return +v
+            if node.op == "!" and isinstance(v, bool):
+                return not v
+            return None
+        if isinstance(node, jp.TernaryExpr):
+            c = self._eval_const(node.test, env)
+            if c is True:
+                return self._eval_const(node.then_expr, env)
+            if c is False:
+                return self._eval_const(node.else_expr, env)
+            return None
+        if isinstance(node, jp.BinOp):
+            lv = self._eval_const(node.left, env)
+            rv = self._eval_const(node.right, env)
+            if lv is None or rv is None:
+                return None
+            op = node.op
+            try:
+                if op == "+":
+                    if isinstance(lv, str) or isinstance(rv, str):
+                        return str(lv) + str(rv)
+                    return lv + rv
+                if op == "-":
+                    return lv - rv
+                if op == "*":
+                    return lv * rv
+                if op == "/":
+                    if rv == 0:
+                        return None
+                    return lv // rv if (isinstance(lv, int) and isinstance(rv, int)) else lv / rv
+                if op == "%":
+                    return lv % rv if rv != 0 else None
+                if op == "<":
+                    return lv < rv
+                if op == "<=":
+                    return lv <= rv
+                if op == ">":
+                    return lv > rv
+                if op == ">=":
+                    return lv >= rv
+                if op == "==":
+                    return lv == rv
+                if op == "!=":
+                    return lv != rv
+                if op == "&&":
+                    return bool(lv) and bool(rv)
+                if op == "||":
+                    return bool(lv) or bool(rv)
+            except Exception:
+                return None
+            return None
+        if isinstance(node, jp.CallExpr) and isinstance(node.callee, jp.MemberAccess):
+            recv_c = self._eval_const(node.callee.obj, env)
+            m = node.callee.attr
+            if isinstance(recv_c, str):
+                if m == "charAt" and len(node.args) == 1:
+                    idx = self._eval_const(node.args[0], env)
+                    if isinstance(idx, int) and 0 <= idx < len(recv_c):
+                        return recv_c[idx]
+                if m == "length" and not node.args:
+                    return len(recv_c)
+                if m == "substring":
+                    if len(node.args) == 1:
+                        s_i = self._eval_const(node.args[0], env)
+                        if isinstance(s_i, int) and 0 <= s_i <= len(recv_c):
+                            return recv_c[s_i:]
+                    elif len(node.args) == 2:
+                        s_i = self._eval_const(node.args[0], env)
+                        e_i = self._eval_const(node.args[1], env)
+                        if isinstance(s_i, int) and isinstance(e_i, int) and 0 <= s_i <= e_i <= len(recv_c):
+                            return recv_c[s_i:e_i]
+                if m == "equals" and len(node.args) == 1:
+                    other = self._eval_const(node.args[0], env)
+                    if other is not None:
+                        return recv_c == other
+                if m == "indexOf" and len(node.args) == 1:
+                    sub = self._eval_const(node.args[0], env)
+                    if isinstance(sub, str):
+                        return recv_c.find(sub)
+        return None
+
+    def _const_bool(self, node, env=None):
+        if env is not None:
+            v = self._eval_const(node, env)
+            if isinstance(v, bool):
+                return v
         if isinstance(node, jp.Literal) and node.lit_kind == "bool":
             return bool(node.value)
         if isinstance(node, jp.UnaryOp) and node.op == "!":
-            inner = self._const_bool(node.operand)
+            inner = self._const_bool(node.operand, env)
             return (not inner) if inner is not None else None
         return None
 

@@ -70,6 +70,10 @@ def _fmt_text(result, show_suppressed=False, show_surface=False, full_chain=Fals
             if f.sink_code:
                 lines.append("    Code     : %s" % f.sink_code)
             lines.append("    Source   : [%s] %s" % (f.source_kind, f.source_origin))
+            if full_chain and getattr(f, "full_stack_chain", None) and f.full_stack_chain.get("nodes"):
+                lines.append("    FullStack:")
+                for n in f.full_stack_chain["nodes"]:
+                    lines.append("      [%s] %s (%s)" % (n["layer"].upper(), n["label"], n["detail"]))
             if full_chain and getattr(f, "call_stack", None):
                 lines.append("    CallStack:")
                 for fr in f.call_stack:
@@ -84,6 +88,9 @@ def _fmt_text(result, show_suppressed=False, show_surface=False, full_chain=Fals
                 lines.append("    Witness  :")
                 for s in f.trace:
                     lines.append("      -> %s:%d:%d  %s" % (rel(s.file), s.line, s.col, s.msg))
+            if full_chain and getattr(f, "verification_contract", None):
+                vc = f.verification_contract
+                lines.append("    Verify   : %s" % vc.get("safe_request_skeleton", "").replace("\n", " | "))
             lines.append("    Fix      : %s" % f.help)
             lines.append("")
 
@@ -274,6 +281,7 @@ def cmd_scan(args):
                 payload["suppressed"] = [s.to_dict() for s in res["suppressed"]]
             if getattr(args, "surface", False):
                 payload["attack_surface"] = res.get("attack_surface", [])
+                payload["fullstack_topology"] = res.get("fullstack_topology", {})
             if ai_report is not None:
                 payload["ai_review"] = ai_report
             if deep_report is not None:

@@ -46,6 +46,12 @@ def _render_jira_markdown(f_dict, rel_path, repo_meta=None, ai_item=None):
             ep.get("http_method"), ep.get("path"), ep.get("controller"),
             ep.get("handler"), ep.get("auth_level")
         ))
+    fchain = f_dict.get("full_stack_chain") or {}
+    if fchain.get("nodes"):
+        lines.append("")
+        lines.append("### Full-Stack Lineage (Frontend -> Gateway -> Backend -> Sink)")
+        for n in fchain["nodes"]:
+            lines.append("- `[%s]` **%s** (%s)" % (n["layer"].upper(), n["label"], n["detail"]))
     stack = f_dict.get("call_stack") or []
     if stack:
         lines.append("")
@@ -59,6 +65,13 @@ def _render_jira_markdown(f_dict, rel_path, repo_meta=None, ai_item=None):
                 lines.append("```")
                 lines.append(snip)
                 lines.append("```")
+    vc = f_dict.get("verification_contract")
+    if vc and vc.get("safe_request_skeleton"):
+        lines.append("")
+        lines.append("### Verification Request Contract (Non-Weaponized)")
+        lines.append("```http")
+        lines.append(vc["safe_request_skeleton"])
+        lines.append("```")
     if ai_item:
         lines.append("")
         lines.append("### AI Adversarial Review")
@@ -114,6 +127,9 @@ def to_n8n_cli_json(scan_result, active_findings=None, scan_mode="full", diff=No
             "source": fd["source"],
             "entrypoint": fd.get("entrypoint"),
             "call_stack": fd.get("call_stack", []),
+            "full_stack_chain": fd.get("full_stack_chain"),
+            "mermaid_graph": fd.get("mermaid_graph", ""),
+            "verification_contract": fd.get("verification_contract"),
             "sink_context": fd.get("sink_context"),
             "proof": fd.get("proof", {}),
             "ai_review": ai_item,
@@ -177,6 +193,7 @@ def to_n8n_cli_json(scan_result, active_findings=None, scan_mode="full", diff=No
         "items": items,
         "resolved_fingerprints": diff["resolved_fingerprints"] if diff is not None else [],
         "attack_surface": scan_result.get("attack_surface", []),
+        "fullstack_topology": scan_result.get("fullstack_topology", {}),
     }
     if deep_report is not None:
         out["exploration_graph"] = deep_report.get("exploration_graph", {})

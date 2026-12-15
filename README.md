@@ -34,7 +34,7 @@ Instead of alerting on noisy syntactic patterns, Precisa runs cross-file fixpoin
 - **Zero External Dependencies**: Pure Python 3.9+ standard library. No build/compilation required, no database required, runs in air-gapped financial or enterprise environments out of the box.
 - **Multi-Language Engine**: Native AST & dataflow backends for **Python**, **Java** (including MyBatis XML/annotations, DTO/POJO getters, `Interface → Impl` polymorphism, XXE hardening, and on-demand JAR decompilation), **JavaScript**, and **TypeScript**.
 - **3-Tier Execution Model**: Light enough for millisecond `pre-commit`/MR gates, deep enough for adversarial IDOR & broken-auth discovery.
-- **Commercial-Grade Full-Chain Evidence**: Every finding ships with a stable SHA-256 fingerprint, matched HTTP entrypoint & auth level, frame-by-frame call stack, enclosing class/method signatures, and `±4`-line highlighted code context.
+- **Commercial-Grade Full-Chain Evidence**: Every finding ships with a stable SHA-256 fingerprint, matched **Frontend → Gateway (Spring Cloud Gateway / Zuul / Nginx) → Controller → Service → Mapper/XML → Sink** cross-layer lineage (with Mermaid & interactive Web UI SVG graphs), `±4`-line highlighted code context, and non-weaponized **Safe Verification Request Contracts**.
 - **Enterprise SecOps Ready**: Native support for **GitLab** (SAST v15 + MR comments + `.gitlab-ci.yml`), **Jenkins** (JUnit XML + `Jenkinsfile`), **n8n** (`--git-url` + `--format n8n` + `--exit-zero` + async `/api/jobs` + importable workflow), and **Jira Cloud** (REST API v3 ADF + JQL fingerprint deduplication).
 
 ---
@@ -93,10 +93,15 @@ flowchart TD
 | **JavaScript / TypeScript** | 24 | 12 | 0 | 12 | 0 | **100%** | **100%** |
 | **Total** | **130** | **65** | **0** | **65** | **0** | **100.00%** | **100.00%** |
 
-### Real-World Zero-FP Validation
-- **Python 3.9 Standard Library (498 modules, 5.0 s)**: **0 false positives**, and automatically rediscovered **CVE-2015-20107** (`mailcap.py:275`, 3-hop inter-procedural command injection).
-- **Precisa Self-Scan (35 files)**: **0 false positives**.
-- **Automated Test Suite**: `15/15` unit & integration tests passing in `< 0.2 s`.
+### Third-Party Java Benchmarks & Real-World Zero-FP Validation
+
+| Repository / Benchmark | Scale | Parse Errors | Time | Result |
+|---|---|---:|---:|---|
+| **OWASP BenchmarkJava** (v1.2, 4 covered categories: `cmdi`, `xss`, `pathtraver`, `sqli`) | **2,740 Java files** (1,478 scored cases) | **0** | 24.48 s | **0.0% FPR (0 False Positives)** · **40.8% TPR** · **40.8% Youden** (`cmdi` 50.0%, `xss` 45.9%, `pathtraver` 43.6%, `sqli` 30.5%) |
+| **JoyChou93/java-sec-code** (Spring Boot + MyBatis) | **80 files** | **0** | 0.19 s | **37 proven findings** across 8 categories (incl. all `${}` MyBatis SQLi, 0 FP on `#{}`) + 133 endpoints |
+| **Spring PetClinic** (Healthy Spring Boot app) | **50 files** | **0** | 0.09 s | **0 False Positives** + 17 endpoints mapped |
+| **Python 3.9 Standard Library** | **498 modules** | **0** | 5.00 s | **0 False Positives**, rediscovered **CVE-2015-20107** (`mailcap.py:275`) |
+| **Precisa Self-Scan & Test Suite** | **36 files** | **0** | < 0.2 s | **0 False Positives**, **17/17** unit & integration tests passing |
 
 ---
 

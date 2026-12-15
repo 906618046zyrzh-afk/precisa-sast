@@ -225,6 +225,7 @@ def make_handler(scan_root):
                         "findings": [x.to_dict() for x in res["findings"]],
                         "suppressed": [x.to_dict() for x in res["suppressed"]],
                         "attack_surface": res.get("attack_surface", []),
+                        "fullstack_topology": res.get("fullstack_topology", {}),
                         "ai_review": ai_rep,
                         "sarif": to_sarif(res["findings"], base_dir=os.path.dirname(fp)),
                     })
@@ -263,6 +264,7 @@ def make_handler(scan_root):
                         "findings": [x.to_dict() for x in res["findings"]],
                         "suppressed": [x.to_dict() for x in res["suppressed"]],
                         "attack_surface": res.get("attack_surface", []),
+                        "fullstack_topology": res.get("fullstack_topology", {}),
                         "ai_review": ai_rep,
                         "deep_audit": deep_rep,
                         "sarif": to_sarif(res["findings"], base_dir=base),

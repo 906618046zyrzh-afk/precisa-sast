@@ -190,6 +190,14 @@
             输入相对挂载根目录（Docker 默认 <code>/workspace</code>）的子路径进行全项目跨模块扫描：
           </p>
           <input type="text" id="pathInput" value="." placeholder="例如: . 或 src/backend">
+          <div style="margin-top:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <label style="font-size:12px;color:var(--muted)">扫描档位：</label>
+            <select id="tierSelect" style="background:#090E1A;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12px">
+              <option value="fast">Tier 1 · 轻量 CI 门禁（0 Token / 确定性证明）</option>
+              <option value="ai_review">Tier 2 · 中度 AI 复核（单轮验证 + 越权审计）</option>
+              <option value="deep_audit">Tier 3 · 重量双 Agent 深挖（多轮 ReAct + JAR 反编译）</option>
+            </select>
+          </div>
           <div class="toolbar">
             <span style="font-size:12px;color:var(--muted)" id="rootHint">Root: /workspace</span>
             <button class="btn primary" onclick="scanPath()">扫描目录</button>
@@ -198,9 +206,9 @@
 
         <div id="pane-bench" style="display:none">
           <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
-            一键对内置 124 个多语言正负对抗用例（Python 64 + Java 36 + JS/TS 24）执行在线实时验证，检验准确率与召回率：
+            一键对内置 130 个多语言正负对抗用例（Python 64 + Java 42 + JS/TS 24）执行在线实时验证，检验准确率与召回率：
           </p>
-          <button class="btn primary" onclick="runBenchmark()">运行 124 用例多语言基准</button>
+          <button class="btn primary" onclick="runBenchmark()">运行 130 用例多语言基准</button>
           <div id="benchResult" style="margin-top:14px"></div>
         </div>
       </div>
@@ -213,6 +221,7 @@
           <button class="tab active" id="tabFnd" onclick="switchResTab('findings', this)">已证成漏洞 (<span id="cntFnd">0</span>)</button>
           <button class="tab" id="tabSup" onclick="switchResTab('suppressed', this)">证明拦截详情 (<span id="cntSup">0</span>)</button>
           <button class="tab" id="tabSurf" onclick="switchResTab('surface', this)">接口攻击面 (<span id="cntSurf">0</span>)</button>
+          <button class="tab" id="tabTopo" onclick="switchResTab('topology', this)">全栈架构图谱 (<span id="cntTopo">0</span>)</button>
         </div>
         <div class="btn-group">
           <button class="btn" onclick="downloadExport('sarif')">导出 SARIF 2.1.0</button>
@@ -360,9 +369,77 @@ function switchResTab(t, el) {
   renderResults();
 }
 
+const LAYER_COLORS = {
+  frontend: { bg: "#172554", stroke: "#38BDF8", tag: "前端 UI" },
+  gateway:  { bg: "#3B0764", stroke: "#C084FC", tag: "网关路由" },
+  entrypoint:{ bg: "#1E1B4B", stroke: "#818CF8", tag: "入口端点" },
+  controller:{ bg: "#0F172A", stroke: "#60A5FA", tag: "控制层" },
+  service:  { bg: "#064E3B", stroke: "#34D399", tag: "服务层" },
+  mapper:   { bg: "#451A03", stroke: "#FBBF24", tag: "映射层" },
+  sink:     { bg: "#4C0519", stroke: "#FB7185", tag: "危险汇点" },
+};
+
+function renderChainSvg(nodes) {
+  if (!nodes || !nodes.length) return "";
+  const w = 156, h = 54, gap = 24, pad = 8;
+  const totalW = pad * 2 + nodes.length * w + (nodes.length - 1) * gap;
+  const totalH = h + pad * 2 + 6;
+  const defs = `<defs><marker id="arr" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#64748B"/></marker></defs>`;
+  const body = nodes.map((n, i) => {
+    const x = pad + i * (w + gap);
+    const y = pad;
+    const c = LAYER_COLORS[n.layer] || LAYER_COLORS.service;
+    const shortLbl = esc((n.label || "").slice(0, 20));
+    const shortDet = esc((n.file || "").split("/").pop() + ":" + (n.line || ""));
+    const arrow = i < nodes.length - 1
+      ? `<line x1="${x + w}" y1="${y + h / 2}" x2="${x + w + gap - 2}" y2="${y + h / 2}" stroke="#64748B" stroke-width="1.6" marker-end="url(#arr)"/>`
+      : "";
+    return `<g><title>${esc(n.layer)}: ${esc(n.label)} (${esc(n.detail)})</title>
+      <rect x="${x}" y="${y}" rx="8" ry="8" width="${w}" height="${h}" fill="${c.bg}" stroke="${c.stroke}" stroke-width="1.4"/>
+      <text x="${x + 8}" y="${y + 15}" fill="${c.stroke}" font-size="10" font-weight="700">${esc(c.tag)}</text>
+      <text x="${x + 8}" y="${y + 31}" fill="#E2E8F0" font-size="11" font-family="ui-monospace,monospace">${shortLbl}</text>
+      <text x="${x + 8}" y="${y + 45}" fill="#94A3B8" font-size="10">${shortDet}</text>
+    </g>${arrow}`;
+  }).join("");
+  return `<div style="overflow-x:auto;margin:8px 0;padding:4px;background:#080D1A;border:1px solid var(--border);border-radius:8px">
+    <svg width="${totalW}" height="${totalH}" viewBox="0 0 ${totalW} ${totalH}">${defs}${body}</svg>
+  </div>`;
+}
+
+function copyMermaid(idx) {
+  const f = (lastData && lastData.findings || [])[idx];
+  if (f && f.mermaid_graph && navigator.clipboard) {
+    navigator.clipboard.writeText(f.mermaid_graph);
+  }
+}
+
 function renderResults() {
   const pane = document.getElementById("resultPane");
   if (!lastData) return;
+  if (curResTab === "topology") {
+    const topo = lastData.fullstack_topology || {};
+    const gws = topo.gateway_routes || [];
+    const fes = topo.frontend_calls || [];
+    const links = topo.links || [];
+    if (!gws.length && !fes.length && !links.length) {
+      pane.innerHTML = '<div class="empty">当前扫描未发现网关配置、前端请求或跨层拓扑链接。</div>';
+      return;
+    }
+    const gwHtml = gws.length
+      ? `<h4>网关路由 (${gws.length})</h4><table><thead><tr><th>类型</th><th>匹配规则</th><th>StripPrefix</th><th>上游</th></tr></thead><tbody>` +
+        gws.map(g => `<tr><td>${esc(g.kind)}</td><td><code>${esc(g.predicate)}</code></td><td>${g.strip_prefix || 0}</td><td><code>${esc(g.uri)}</code></td></tr>`).join("") + `</tbody></table>`
+      : "";
+    const feHtml = fes.length
+      ? `<h4 style="margin-top:12px">前端 API 调用 (${fes.length})</h4><table><thead><tr><th>Method</th><th>URL</th><th>源码位置</th></tr></thead><tbody>` +
+        fes.map(c => `<tr><td><code>${esc(c.http_method)}</code></td><td><code>${esc(c.url_path)}</code></td><td>${esc(c.file)}:${c.line}</td></tr>`).join("") + `</tbody></table>`
+      : "";
+    const lkHtml = links.length
+      ? `<h4 style="margin-top:12px">跨层调用拓扑 (${links.length})</h4><table><thead><tr><th>前端调用</th><th>网关/外部 URL</th><th>后端 Controller</th><th>鉴权</th></tr></thead><tbody>` +
+        links.map(l => `<tr><td>${l.frontend ? esc(l.frontend.file + ":" + l.frontend.line) : "-"}</td><td><code>${esc(l.external_url)}</code></td><td><code>${esc(l.backend.controller)}.${esc(l.backend.handler)}</code></td><td>${esc(l.backend.auth_level)}</td></tr>`).join("") + `</tbody></table>`
+      : "";
+    pane.innerHTML = gwHtml + feHtml + lkHtml;
+    return;
+  }
   if (curResTab === "surface") {
     const eps = lastData.attack_surface || [];
     if (!eps.length) {
@@ -384,10 +461,15 @@ function renderResults() {
     return;
   }
   if (curResTab === "findings") {
-    pane.innerHTML = list.map(f => {
+    pane.innerHTML = list.map((f, idx) => {
       const sevCls = f.severity === "critical" ? "b-crit" : (f.severity === "high" ? "b-high" : "b-med");
       const epHtml = f.entrypoint
         ? `<div style="font-size:12px;color:#A5B4FC;margin:6px 0">入口端点：<code>${esc(f.entrypoint.http_method)} ${esc(f.entrypoint.path)}</code> · 鉴权：<code>${esc(f.entrypoint.auth_level)}</code></div>`
+        : "";
+      const chainSvg = (f.full_stack_chain && f.full_stack_chain.nodes) ? renderChainSvg(f.full_stack_chain.nodes) : "";
+      const vc = f.verification_contract;
+      const vcHtml = vc && vc.safe_request_skeleton
+        ? `<details style="margin:6px 0"><summary style="cursor:pointer;font-size:12px;color:#FDE68A">安全验证契约 (非武器化请求骨架)</summary><pre class="code-line">${esc(vc.safe_request_skeleton)}</pre></details>`
         : "";
       const stackHtml = (f.call_stack && f.call_stack.length)
         ? f.call_stack.map(fr => {
@@ -402,12 +484,17 @@ function renderResults() {
       return `<div class="finding sev-${esc(f.severity)}">
         <div class="f-top">
           <div><span class="badge ${sevCls}">${esc(f.rule_id)}</span> <span class="badge b-cwe">${esc(f.cwe)}</span> <strong>${esc(f.title)}</strong></div>
-          <span style="font-size:12px;color:var(--muted)">${esc(f.file.split("/").pop())}:${f.line} · fp:${esc((f.fingerprint || "").slice(0,8))}</span>
+          <div style="display:flex;align-items:center;gap:8px">
+            ${f.mermaid_graph ? `<button class="btn" style="padding:3px 8px;font-size:11px" onclick="copyMermaid(${idx})">复制 Mermaid</button>` : ""}
+            <span style="font-size:12px;color:var(--muted)">${esc(f.file.split("/").pop())}:${f.line} · fp:${esc((f.fingerprint || "").slice(0,8))}</span>
+          </div>
         </div>
         ${epHtml}
+        ${chainSvg}
         ${f.code ? `<div class="code-line">${esc(f.code)}</div>` : ""}
         <div class="proof-grid">${proofs}</div>
         <div class="trace">${stackHtml}</div>
+        ${vcHtml}
         <div style="font-size:12px;color:#93C5FD;margin-top:8px">修复建议：${esc(f.help)}</div>
       </div>`;
     }).join("");
@@ -432,6 +519,8 @@ function updateStats(d) {
   document.getElementById("cntFnd").textContent = (d.findings || []).length;
   document.getElementById("cntSup").textContent = (d.suppressed || []).length;
   document.getElementById("cntSurf").textContent = (d.attack_surface || []).length;
+  const topo = d.fullstack_topology || {};
+  document.getElementById("cntTopo").textContent = (topo.links || []).length + (topo.gateway_routes || []).length;
   renderResults();
 }
 
@@ -450,9 +539,15 @@ async function scanCode() {
 }
 
 async function scanPath() {
+  const tier = document.getElementById("tierSelect").value;
   const res = await fetch("/api/scan/path", {
     method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({path: document.getElementById("pathInput").value, audit: document.getElementById("chkAudit").checked})
+    body: JSON.stringify({
+      path: document.getElementById("pathInput").value,
+      audit: document.getElementById("chkAudit").checked,
+      ai_review: tier === "ai_review",
+      deep_audit: tier === "deep_audit"
+    })
   });
   const d = await res.json();
   if (!res.ok) return alert(d.error || "扫描失败");
