@@ -161,7 +161,7 @@
         <div class="tabs">
           <button class="tab active" onclick="switchMode('code', this)">代码沙箱扫描</button>
           <button class="tab" onclick="switchMode('path', this)">挂载目录扫描</button>
-          <button class="tab" onclick="switchMode('bench', this)">124 用例多语言基准</button>
+          <button class="tab" onclick="switchMode('bench', this)">138 用例多语言基准</button>
         </div>
         <label class="chk"><input type="checkbox" id="chkAudit"> 开启密钥审计层 (--audit)</label>
       </div>
@@ -206,9 +206,9 @@
 
         <div id="pane-bench" style="display:none">
           <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
-            一键对内置 130 个多语言正负对抗用例（Python 64 + Java 42 + JS/TS 24）执行在线实时验证，检验准确率与召回率：
+            一键对内置 138 个多语言正负对抗用例（Python 64 + Java 50 + JS/TS 24）执行在线实时验证，检验准确率与召回率：
           </p>
-          <button class="btn primary" onclick="runBenchmark()">运行 130 用例多语言基准</button>
+          <button class="btn primary" onclick="runBenchmark()">运行 138 用例多语言基准</button>
           <div id="benchResult" style="margin-top:14px"></div>
         </div>
       </div>
@@ -222,6 +222,7 @@
           <button class="tab" id="tabSup" onclick="switchResTab('suppressed', this)">证明拦截详情 (<span id="cntSup">0</span>)</button>
           <button class="tab" id="tabSurf" onclick="switchResTab('surface', this)">接口攻击面 (<span id="cntSurf">0</span>)</button>
           <button class="tab" id="tabTopo" onclick="switchResTab('topology', this)">全栈架构图谱 (<span id="cntTopo">0</span>)</button>
+          <button class="tab" id="tabChain" onclick="switchResTab('chains', this)">复合攻击链 (<span id="cntChain">0</span>)</button>
         </div>
         <div class="btn-group">
           <button class="btn" onclick="downloadExport('sarif')">导出 SARIF 2.1.0</button>
@@ -377,6 +378,11 @@ const LAYER_COLORS = {
   service:  { bg: "#064E3B", stroke: "#34D399", tag: "服务层" },
   mapper:   { bg: "#451A03", stroke: "#FBBF24", tag: "映射层" },
   sink:     { bg: "#4C0519", stroke: "#FB7185", tag: "危险汇点" },
+  entry:    { bg: "#1E1B4B", stroke: "#818CF8", tag: "入口突破" },
+  bypass:   { bg: "#3B0764", stroke: "#C084FC", tag: "权限绕过" },
+  escalate: { bg: "#451A03", stroke: "#FBBF24", tag: "链式提权" },
+  pivot:    { bg: "#172554", stroke: "#38BDF8", tag: "内网横向" },
+  impact:   { bg: "#4C0519", stroke: "#FB7185", tag: "最终危害" },
 };
 
 function renderChainSvg(nodes) {
@@ -413,9 +419,53 @@ function copyMermaid(idx) {
   }
 }
 
+function copyChainMermaid(idx) {
+  const ch = (lastData && lastData.attack_chains || [])[idx];
+  if (ch && ch.mermaid_chain && navigator.clipboard) {
+    navigator.clipboard.writeText(ch.mermaid_chain);
+  }
+}
+
 function renderResults() {
   const pane = document.getElementById("resultPane");
   if (!lastData) return;
+  if (curResTab === "chains") {
+    const chains = lastData.attack_chains || [];
+    if (!chains.length) {
+      pane.innerHTML = '<div class="empty">当前扫描未发现可串联的复合攻击链。</div>';
+      return;
+    }
+    pane.innerHTML = chains.map((ch, idx) => {
+      const sevCls = ch.severity === "critical" ? "b-crit" : "b-high";
+      const svgNodes = (ch.steps || []).map(st => ({
+        layer: st.stage || "bypass",
+        label: st.label,
+        detail: st.detail,
+        file: st.file || "",
+        line: st.line || 1
+      }));
+      const svgHtml = renderChainSvg(svgNodes);
+      const stepsHtml = (ch.steps || []).map(st =>
+        `<div class="trace-step">Step ${st.order} [${esc(st.stage).toUpperCase()}] <strong>${esc(st.label)}</strong> · ${esc((st.file || "").split("/").pop())}:${st.line || 1} — ${esc(st.detail)}</div>`
+      ).join("");
+      const verHtml = (ch.safe_verification_plan || []).map(v =>
+        `<div style="font-size:12px;color:#FDE68A;margin-top:4px">• ${esc(v)}</div>`
+      ).join("");
+      return `<div class="finding sev-${esc(ch.severity)}">
+        <div class="f-top">
+          <div><span class="badge ${sevCls}">${esc(ch.chain_id)}</span> <span class="badge b-cwe">${esc(ch.category)}</span> <strong>${esc(ch.title)}</strong></div>
+          <div style="display:flex;align-items:center;gap:8px">
+            ${ch.mermaid_chain ? `<button class="btn" style="padding:3px 8px;font-size:11px" onclick="copyChainMermaid(${idx})">复制 Mermaid 利用链</button>` : ""}
+          </div>
+        </div>
+        <div style="font-size:12px;color:#E2E8F0;margin:6px 0">${esc(ch.impact_summary)}</div>
+        ${svgHtml}
+        <div class="trace">${stepsHtml}</div>
+        ${verHtml ? `<div style="margin-top:8px">${verHtml}</div>` : ""}
+      </div>`;
+    }).join("");
+    return;
+  }
   if (curResTab === "topology") {
     const topo = lastData.fullstack_topology || {};
     const gws = topo.gateway_routes || [];
@@ -521,6 +571,7 @@ function updateStats(d) {
   document.getElementById("cntSurf").textContent = (d.attack_surface || []).length;
   const topo = d.fullstack_topology || {};
   document.getElementById("cntTopo").textContent = (topo.links || []).length + (topo.gateway_routes || []).length;
+  document.getElementById("cntChain").textContent = (d.attack_chains || []).length;
   renderResults();
 }
 

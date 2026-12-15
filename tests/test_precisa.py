@@ -788,6 +788,131 @@ class TestPrecisaEngine(unittest.TestCase):
             self.assertEqual(vc["gateway_route"], "pay-service")
             self.assertIn("<UNTRUSTED_INPUT>", vc["safe_request_skeleton"])
 
+    def test_java_inner_class_wrapper_base64_and_array_cmd_recall(self):
+        with tempfile.TemporaryDirectory() as td:
+            # Two files both defining inner class `Test` must resolve locally without collision
+            with open(os.path.join(td, "AAASafeTest.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import javax.servlet.http.*;\n"
+                    "import java.sql.*;\n"
+                    "public class AAASafeTest extends HttpServlet {\n"
+                    "    protected void doPost(HttpServletRequest req, HttpServletResponse resp) throws Exception {\n"
+                    "        String param = req.getParameter(\"q\");\n"
+                    "        String bar = new Test().doSomething(req, param);\n"
+                    "        DatabaseHelper.JDBCtemplate.queryForObject(\"SELECT * FROM u WHERE n='\" + bar + \"'\", String.class);\n"
+                    "    }\n"
+                    "    public class Test { public String doSomething(HttpServletRequest r, String p) { return \"fixed\"; } }\n"
+                    "}\n"
+                )
+            with open(os.path.join(td, "ReqWrap.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import javax.servlet.http.*;\n"
+                    "public class ReqWrap {\n"
+                    "    private HttpServletRequest request;\n"
+                    "    public ReqWrap(HttpServletRequest r) { this.request = r; }\n"
+                    "    public String getTheParam(String k) { return request.getParameter(k); }\n"
+                    "    public String getSafeVal(String k) { return \"bar\"; }\n"
+                    "}\n"
+                )
+            with open(os.path.join(td, "ZZZVulnTest.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import javax.servlet.http.*;\n"
+                    "import java.util.*;\n"
+                    "public class ZZZVulnTest extends HttpServlet {\n"
+                    "    protected void doPost(HttpServletRequest req, HttpServletResponse resp) throws Exception {\n"
+                    "        ReqWrap wrap = new ReqWrap(req);\n"
+                    "        String param = wrap.getTheParam(\"x\");\n"
+                    "        String safe = wrap.getSafeVal(\"x\");\n"
+                    "        String bar = new Test().doSomething(req, new String(Base64.getDecoder().decode(param)));\n"
+                    "        String[] cmds = {\"sh\", \"-c\", \"echo \" + bar};\n"
+                    "        new ProcessBuilder(cmds);\n"
+                    "        new ProcessBuilder(new String[]{\"sh\", \"-c\", safe});\n"
+                    "        DatabaseHelper.JDBCtemplate.queryForObject(\"SELECT * FROM u WHERE n='\" + bar + \"'\", String.class);\n"
+                    "    }\n"
+                    "    public class Test { public String doSomething(HttpServletRequest r, String p) { return p; } }\n"
+                    "}\n"
+                )
+            res = ProjectAnalyzer(languages=["java"]).scan_path(td)
+            hits = sorted((os.path.basename(x.file), x.rule_id) for x in res["findings"])
+            self.assertEqual(hits, [("ZZZVulnTest.java", "JAVA-CMDI"), ("ZZZVulnTest.java", "JAVA-SQLI")])
+
+    def test_java_auth_idor_mass_assign_biz_logic_and_attack_chains(self):
+        from precisa.integrations import to_n8n_cli_json
+
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "SecurityConfig.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.context.annotation.*;\n"
+                    "@Configuration\n"
+                    "public class SecurityConfig {\n"
+                    "    public void configure(HttpSecurity http) throws Exception {\n"
+                    "        http.csrf().disable().authorizeRequests().anyRequest().permitAll();\n"
+                    "        CorsConfiguration cfg = new CorsConfiguration();\n"
+                    "        cfg.allowedOrigins(\"*\");\n"
+                    "        cfg.allowCredentials(true);\n"
+                    "    }\n"
+                    "    public Object parseJwt(String tok) {\n"
+                    "        return Jwts.parser().setSigningKey(\"weak123\").parse(tok);\n"
+                    "    }\n"
+                    "}\n"
+                )
+            with open(os.path.join(td, "FinEntities.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "@Entity\n"
+                    "public class UserAccount {\n"
+                    "    private String name;\n"
+                    "    private String role;\n"
+                    "    private double balance;\n"
+                    "}\n"
+                    "public class AccountPatchDto {\n"
+                    "    private String name;\n"
+                    "}\n"
+                )
+            with open(os.path.join(td, "FinController.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.web.bind.annotation.*;\n"
+                    "import org.springframework.beans.BeanUtils;\n"
+                    "@RestController\n"
+                    "@RequestMapping(\"/fin\")\n"
+                    "public class FinController {\n"
+                    "    private AccountRepo accountRepo;\n"
+                    "    private RestTemplate restTemplate;\n"
+                    "    @GetMapping(\"/orders/{orderId}\")\n"
+                    "    public Object orderDetail(@PathVariable String orderId) {\n"
+                    "        return accountRepo.findById(orderId);\n"
+                    "    }\n"
+                    "    @PostMapping(\"/profile\")\n"
+                    "    public Object patchProfile(@RequestBody AccountPatchDto dto) {\n"
+                    "        UserAccount acct = new UserAccount();\n"
+                    "        BeanUtils.copyProperties(dto, acct);\n"
+                    "        return accountRepo.save(acct);\n"
+                    "    }\n"
+                    "    @PostMapping(\"/withdraw\")\n"
+                    "    public String withdraw(@RequestParam double amount, @RequestParam String targetUrl) {\n"
+                    "        accountRepo.setBalance(amount);\n"
+                    "        return restTemplate.getForObject(targetUrl, String.class);\n"
+                    "    }\n"
+                    "}\n"
+                )
+            res = ProjectAnalyzer(languages=["java"]).scan_path(td)
+            rules_found = {x.rule_id for x in res["findings"]}
+            self.assertIn("JAVA-AUTH", rules_found)
+            self.assertIn("JAVA-IDOR", rules_found)
+            self.assertIn("JAVA-MASS-ASSIGN", rules_found)
+            self.assertIn("JAVA-BIZ-LOGIC", rules_found)
+            self.assertIn("JAVA-SSRF", rules_found)
+
+            chains = res.get("attack_chains", [])
+            cats = {c["category"] for c in chains}
+            self.assertIn("CHAIN-PRIVESC", cats)
+            self.assertIn("CHAIN-FIN-ABUSE", cats)
+            for c in chains:
+                self.assertIn("flowchart TD", c["mermaid_chain"])
+                self.assertTrue(len(c["safe_verification_plan"]) >= 1)
+
+            n8n_out = to_n8n_cli_json(res, base_dir=td)
+            self.assertTrue(len(n8n_out["attack_chains"]) >= 2)
+
 
 if __name__ == "__main__":
     unittest.main()

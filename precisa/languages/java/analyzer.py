@@ -4,6 +4,7 @@ import re
 from collections import namedtuple
 
 from precisa.languages.java import parser as jp
+from precisa.languages.java.biz_audit import run_java_biz_audit
 from precisa.languages.java.mybatis import collect_mybatis_xml_stmts, extract_mybatis_annotation_stmts
 from precisa.languages.java.surface import extract_java_attack_surface
 from precisa.languages.java.rules import (
@@ -37,7 +38,7 @@ from precisa.secrets import scan_text_secrets
 from precisa.taint import ALL, EMPTY, HOST_FIXED_RE, SSRF_RULES, AV, Flow, Step, concat, const_av, join, merge_flows
 
 JavaParamSink = namedtuple("JavaParamSink", "param_idx param_flow rule_id file line col sink_name")
-PRINTF_SPEC_RE = re.compile(r"%[-+# 0,(]*(?:\d+)?(?:\.\d+)?([bBhHsScCdoxXeEfgGaAtT%n])")
+PRINTF_SPEC_RE = re.compile(r"%(?:(?P<pos>\d+)\$)?[-+# 0,(]*(?:\d+)?(?:\.\d+)?(?P<conv>[bBhHsScCdoxXeEfgGaAtT%n])")
 
 
 class JavaFunctionSummary(object):
@@ -300,13 +301,38 @@ class JavaProjectAnalyzer(object):
         for inner in decl.inner_classes:
             self._index_class(fi, inner, "%s.%s" % (qualname, inner.name))
 
-    def _resolve_in_type(self, tname, mname, arg_count):
-        # 1) Direct class lookup
+    def _resolve_in_type(self, tname, mname, arg_count, cur_cls=None):
+        # 1) Direct nested inner class / same-file class priority (avoids cross-file `Test` collision)
+        if cur_cls is not None:
+            inner = cur_cls.file_info.classes.get("%s.%s" % (cur_cls.qualname, tname))
+            if inner is not None:
+                found = self._pick_method(inner, mname, arg_count)
+                if found:
+                    return found
+            for same_cls in cur_cls.file_info.classes.values():
+                if same_cls.name == tname:
+                    found = self._pick_method(same_cls, mname, arg_count)
+                    if found:
+                        return found
+            cur_pkg = cur_cls.file_info.package
+            for c in self.classes_by_name.get(tname, ()):
+                if c.file_info.package == cur_pkg:
+                    found = self._pick_method(c, mname, arg_count)
+                    if found:
+                        return found
+        # 2) Global direct class lookup
         for c in self.classes_by_name.get(tname, ()):
             found = self._pick_method(c, mname, arg_count)
             if found:
                 return found
-        # 2) Interface -> Impl / Superclass -> Subclass polymorphic lookup
+        # 3) Interface -> Impl / Superclass -> Subclass polymorphic lookup
+        if cur_cls is not None:
+            cur_pkg = cur_cls.file_info.package
+            for impl_cls in self.impls_by_interface.get(tname, ()):
+                if impl_cls.file_info.package == cur_pkg:
+                    found = self._pick_method(impl_cls, mname, arg_count)
+                    if found:
+                        return found
         for impl_cls in self.impls_by_interface.get(tname, ()):
             found = self._pick_method(impl_cls, mname, arg_count)
             if found:
@@ -324,21 +350,28 @@ class JavaProjectAnalyzer(object):
             if isinstance(obj, jp.Ident):
                 if obj.name in ("this", "super"):
                     return self._pick_method(cur_cls, mname, arg_count)
-                # Static call on class name
-                found = self._resolve_in_type(obj.name, mname, arg_count)
+                # Static call on class name (prioritizing cur_cls file/package)
+                found = self._resolve_in_type(obj.name, mname, arg_count, cur_cls=cur_cls)
                 if found:
                     return found
                 # Instance call on typed local var or injected field (including Interface -> Impl!)
                 tname = env.var_types.get(obj.name) or cur_cls.field_types.get(obj.name)
                 if tname:
-                    found = self._resolve_in_type(tname, mname, arg_count)
+                    found = self._resolve_in_type(tname, mname, arg_count, cur_cls=cur_cls)
                     if found:
                         return found
             elif isinstance(obj, jp.NewExpr):
                 tname = _simple_name(obj.type_name)
-                found = self._resolve_in_type(tname, mname, arg_count)
+                found = self._resolve_in_type(tname, mname, arg_count, cur_cls=cur_cls)
                 if found:
                     return found
+            elif isinstance(obj, jp.CallExpr):
+                inner_mi = self.resolve_callee(cur_cls, obj.callee, env, len(obj.args))
+                if inner_mi is not None and inner_mi.decl.return_type:
+                    ret_t = _simple_name(inner_mi.decl.return_type)
+                    found = self._resolve_in_type(ret_t, mname, arg_count, cur_cls=cur_cls)
+                    if found:
+                        return found
         return None
 
     def resolve_dto_getter_return_type(self, recv_type, getter_name):
@@ -416,6 +449,10 @@ class JavaProjectAnalyzer(object):
                 for af in scan_text_secrets(fi.src, fi.filepath, rule_id="JAVA-SECRET"):
                     all_findings.setdefault(af.key(), af)
 
+        surface = extract_java_attack_surface(self.files)
+        for bf in run_java_biz_audit(self.files, self.classes_by_name, surface):
+            all_findings.setdefault(bf.key(), bf)
+
         findings_list = sorted(all_findings.values(), key=lambda x: (x.file, x.line, x.col, x.rule_id))
         finding_locs = {(f.rule_id, f.file, f.line) for f in findings_list}
         suppressed_list = [
@@ -427,7 +464,7 @@ class JavaProjectAnalyzer(object):
             "parse_errors": self.parse_errors,
             "findings": findings_list,
             "suppressed": suppressed_list,
-            "attack_surface": extract_java_attack_surface(self.files),
+            "attack_surface": surface,
         }
 
     def _is_web_endpoint(self, mi):
@@ -451,6 +488,11 @@ class JavaProjectAnalyzer(object):
     def _initial_method_env(self, mi, symbolic_params=True):
         ci = mi.cls
         env = JavaEnv(vars_map=ci.field_env, var_types=ci.field_types)
+        for fname, ftype in ci.field_types.items():
+            if ftype in WEB_REQUEST_TYPES:
+                env.request_vars.add(fname)
+            elif ftype in WEB_RESPONSE_TYPES:
+                env.response_vars.add(fname)
         is_route = self._is_web_endpoint(mi)
         is_main = (mi.name == "main" and "static" in mi.decl.modifiers and len(mi.decl.params) == 1)
 
@@ -765,6 +807,8 @@ class _JavaMethodInterpreter(object):
             recv = init_expr.callee.obj
             if m in ("getWriter", "getOutputStream") and isinstance(recv, jp.Ident) and recv.name in env.response_vars:
                 env.writer_vars.add(var_name)
+            if m in ("asList", "of"):
+                env.list_elts[var_name] = [self.eval_expr(e, env) for e in init_expr.args]
             # Propagate XXE safety from factory -> parser: db = dbf.newDocumentBuilder()
             if m in ("newDocumentBuilder", "newSAXParser", "newTransformer", "createXMLStreamReader"):
                 if isinstance(recv, jp.Ident) and recv.name in env.xxe_safe_vars:
@@ -775,9 +819,14 @@ class _JavaMethodInterpreter(object):
             if m == "forReadOnlyDataBinding" or m == "forReadWriteDataBinding":
                 env.spel_safe_ctx_vars.add(var_name)
 
+        if isinstance(init_expr, jp.ArrayInit):
+            env.list_elts[var_name] = [self.eval_expr(e, env) for e in init_expr.elts]
+
         if isinstance(init_expr, jp.NewExpr):
             nt = _simple_name(init_expr.type_name)
             env.var_types[var_name] = nt
+            if init_expr.array_elts is not None:
+                env.list_elts[var_name] = [self.eval_expr(e, env) for e in init_expr.array_elts]
             if nt == "Yaml" and init_expr.args:
                 if self._has_safe_yaml_ctor(init_expr.args[0]):
                     env.yaml_safe_vars.add(var_name)
@@ -859,6 +908,10 @@ class _JavaMethodInterpreter(object):
                 return av.cleanse((ALL,), "Java cast to safe type `(%s)`" % stype, "type")
             return av
         if isinstance(node, jp.SubscriptExpr):
+            if isinstance(node.obj, jp.Ident) and node.obj.name in env.list_elts:
+                idx_val = self._eval_const(node.index, env)
+                if isinstance(idx_val, int) and 0 <= idx_val < len(env.list_elts[node.obj.name]):
+                    return env.list_elts[node.obj.name][idx_val]
             return self.eval_expr(node.obj, env).without_const()
         if isinstance(node, jp.ArrayInit):
             return join([self.eval_expr(e, env) for e in node.elts]).without_const()
@@ -869,6 +922,7 @@ class _JavaMethodInterpreter(object):
                     cur = env.get(node.target.name, self.cls.field_env)
                     res = concat([cur, rhs])
                     env.const_vals.pop(node.target.name, None)
+                    env.list_elts.pop(node.target.name, None)
                 else:
                     res = rhs
                     cval = self._eval_const(node.value, env)
@@ -876,11 +930,27 @@ class _JavaMethodInterpreter(object):
                         env.const_vals[node.target.name] = cval
                     else:
                         env.const_vals.pop(node.target.name, None)
+                    if isinstance(node.value, jp.ArrayInit):
+                        env.list_elts[node.target.name] = [self.eval_expr(e, env) for e in node.value.elts]
+                    elif isinstance(node.value, jp.NewExpr) and node.value.array_elts is not None:
+                        env.list_elts[node.target.name] = [self.eval_expr(e, env) for e in node.value.array_elts]
                 stype = env.var_types.get(node.target.name)
                 if stype in JAVA_SAFE_TYPES and res.tainted:
                     res = res.cleanse((ALL,), "Java safe variable type `%s`" % stype, "type")
                 env.set(node.target.name, res.step(_step(self.fp, node.target, "assigned to `%s`" % node.target.name)))
                 return res
+            if isinstance(node.target, jp.SubscriptExpr) and isinstance(node.target.obj, jp.Ident):
+                arr_name = node.target.obj.name
+                cur = env.get(arr_name, self.cls.field_env)
+                env.set(arr_name, join([cur, rhs]).without_const())
+                if arr_name in env.list_elts:
+                    idx_val = self._eval_const(node.target.index, env)
+                    if isinstance(idx_val, int) and 0 <= idx_val < 32:
+                        elts = env.list_elts[arr_name]
+                        while len(elts) <= idx_val:
+                            elts.append(EMPTY)
+                        elts[idx_val] = rhs
+                return rhs
             return rhs
         if isinstance(node, jp.MemberAccess):
             if isinstance(node.obj, jp.Ident) and node.obj.name == "this":
@@ -952,6 +1022,8 @@ class _JavaMethodInterpreter(object):
         """Extract ordered command elements for ProcessBuilder / Runtime.exec(String[])."""
         if len(arg_nodes) == 1:
             a0 = arg_nodes[0]
+            if isinstance(a0, jp.ArrayInit):
+                return [self.eval_expr(e, env) for e in a0.elts]
             if isinstance(a0, jp.NewExpr) and a0.array_elts is not None:
                 return [self.eval_expr(e, env) for e in a0.array_elts]
             if isinstance(a0, jp.Ident) and a0.name in env.list_elts and env.list_elts[a0.name]:
@@ -1004,9 +1076,12 @@ class _JavaMethodInterpreter(object):
                 cats = JAVA_SANITIZERS[dotted]
                 return join(arg_avs).cleanse(cats, "sanitized by `%s()`" % dotted, "sanitizer")
 
-            # String.format(fmt, args...)
+            # String.format(fmt, args...) / String.format(Locale, fmt, args...)
             if dotted == "String.format" and arg_avs:
-                return self._eval_string_format(arg_avs)
+                d0 = _dotted(node.args[0]) or "" if node.args else ""
+                if len(node.args) >= 2 and (d0.startswith("Locale.") or ".Locale." in d0):
+                    return self._eval_string_format(arg_avs[1:], node.args[1:], env)
+                return self._eval_string_format(arg_avs, node.args, env)
 
             # String.valueOf / Objects.toString / URLDecoder.decode / Base64 / Paths.get
             if (dotted in ("String.valueOf", "Objects.toString", "URI.create", "Paths.get", "Path.of",
@@ -1053,10 +1128,20 @@ class _JavaMethodInterpreter(object):
             recv_name = recv_node.name if isinstance(recv_node, jp.Ident) else None
             recv_type = env.var_types.get(recv_name) if recv_name else None
 
-            # HttpServletRequest source methods
-            if recv_name in env.request_vars and mname in REQUEST_SOURCE_METHODS:
-                step = _step(self.fp, node, "HTTP source `%s.%s()`" % (recv_name, mname))
-                return AV((Flow("remote", "%s.%s()" % (recv_name, mname), (step,)),))
+            # HttpServletRequest source methods (supports request.X and this.request.X)
+            is_req_recv = (
+                (recv_name in env.request_vars)
+                or (
+                    isinstance(recv_node, jp.MemberAccess)
+                    and isinstance(recv_node.obj, jp.Ident)
+                    and recv_node.obj.name == "this"
+                    and recv_node.attr in env.request_vars
+                )
+            )
+            if is_req_recv and mname in REQUEST_SOURCE_METHODS:
+                src_lbl = recv_name or ("%s" % recv_node.attr)
+                step = _step(self.fp, node, "HTTP source `%s.%s()`" % (src_lbl, mname))
+                return AV((Flow("remote", "%s.%s()" % (src_lbl, mname), (step,)),))
 
             # HttpServletResponse.setContentType("text/plain" / "application/json")
             if recv_name in env.response_vars and mname == "setContentType" and arg_avs:
@@ -1077,7 +1162,14 @@ class _JavaMethodInterpreter(object):
                 )
                 if is_http_writer:
                     pos_err = "HTTP response Content-Type is non-HTML." if env.response_plain else None
-                    target_xss = self._eval_string_format(arg_avs) if mname in ("printf", "format") else join(arg_avs)
+                    if mname in ("printf", "format"):
+                        d0 = _dotted(node.args[0]) or "" if node.args else ""
+                        if len(node.args) >= 2 and (d0.startswith("Locale.") or ".Locale." in d0):
+                            target_xss = self._eval_string_format(arg_avs[1:], node.args[1:], env)
+                        else:
+                            target_xss = self._eval_string_format(arg_avs, node.args, env)
+                    else:
+                        target_xss = join(arg_avs)
                     self._emit_sink("JAVA-XSS", node, "HttpServletResponse.%s" % mname, target_xss,
                                     reachable=reachable, position_error=pos_err)
                     return EMPTY
@@ -1174,18 +1266,30 @@ class _JavaMethodInterpreter(object):
 
             # SQL sinks: Statement / Connection / JdbcTemplate / EntityManager / Session
             if mname in ("executeQuery", "executeUpdate", "execute", "addBatch", "prepareStatement", "prepareCall",
-                         "query", "queryForObject", "queryForList", "queryForMap", "update",
-                         "createNativeQuery", "createQuery", "createSQLQuery"):
+                         "query", "queryForObject", "queryForList", "queryForMap", "queryForRowSet",
+                         "update", "batchUpdate", "createNativeQuery", "createQuery", "createSQLQuery"):
                 is_sql = (
                     recv_type in SQL_TYPES
                     or (recv_name and (recv_name in SQL_RECEIVER_NAMES or any(s in recv_name.lower() for s in ("stmt", "jdbc", "conn", "entitymanager", "session"))))
+                    or (isinstance(recv_node, jp.MemberAccess) and any(
+                        s in recv_node.attr.lower() for s in ("stmt", "statement", "jdbc", "template", "conn", "entitymanager", "session")
+                    ))
                     or (isinstance(recv_node, jp.CallExpr) and isinstance(recv_node.callee, jp.MemberAccess)
-                        and recv_node.callee.attr in ("createStatement", "prepareStatement", "getSession", "openSession", "createEntityManager"))
+                        and recv_node.callee.attr in (
+                            "createStatement", "prepareStatement", "getSession", "openSession",
+                            "createEntityManager", "getSqlStatement", "getSqlConnection",
+                            "getConnection", "getJdbcTemplate", "getEntityManager",
+                        ))
                 )
+                if not is_sql and isinstance(recv_node, jp.CallExpr):
+                    r_mi = self.proj.resolve_callee(self.cls, recv_node.callee, env, len(recv_node.args))
+                    if r_mi is not None and _simple_name(r_mi.decl.return_type) in SQL_TYPES:
+                        is_sql = True
                 if is_sql and arg_avs:
                     # PreparedStatement.executeQuery() with 0 args is already skipped by `and arg_avs`.
                     extra_tainted = any(a.tainted for a in arg_avs[1:])
-                    self._emit_sink("JAVA-SQLI", node, "%s.%s" % (recv_type or recv_name or "SQL", mname),
+                    sink_label = recv_type or recv_name or (recv_node.attr if isinstance(recv_node, jp.MemberAccess) else "SQL")
+                    self._emit_sink("JAVA-SQLI", node, "%s.%s" % (sink_label, mname),
                                     arg_avs[0], reachable=reachable, extra_tainted_args=extra_tainted)
                     return EMPTY
                 if is_sql and not arg_avs:
@@ -1353,6 +1457,11 @@ class _JavaMethodInterpreter(object):
                     )
                 return recv_av.without_const().step(_step(self.fp, node, "DTO getter `.%s()`" % mname))
 
+            # Chained Base64 / URL / encoding transforms (e.g. Base64.getDecoder().decode(x), encodeBase64(x))
+            if mname in ("decode", "decodeBase64", "encode", "encodeBase64", "encodeBase64String",
+                         "encodeBase64URLSafeString", "encodeToString", "decodeBuffer") and arg_avs:
+                return arg_avs[0].step(_step(self.fp, node, "encoding transform `.%s()`" % mname))
+
             # Standard Java propagators on receiver / args
             parts = []
             if mname in JAVA_RECEIVER_PROPAGATORS:
@@ -1405,11 +1514,18 @@ class _JavaMethodInterpreter(object):
                             ))
         return _instantiate_av(summary.ret_av, arg_avs, call_step)
 
-    def _eval_string_format(self, arg_avs):
+    def _eval_string_format(self, arg_avs, arg_nodes=None, env=None):
         fmt_av = arg_avs[0]
-        rest = arg_avs[1:]
+        rest = list(arg_avs[1:])
+        # Unpack varargs array (e.g., Object[] obj = {param, "b"}; printf("%1$s", obj))
+        if len(rest) == 1 and arg_nodes and env is not None and len(arg_nodes) == 2:
+            a1 = arg_nodes[1]
+            if isinstance(a1, jp.Ident) and a1.name in env.list_elts and env.list_elts[a1.name]:
+                rest = list(env.list_elts[a1.name])
+            elif isinstance(a1, jp.NewExpr) and a1.array_elts is not None:
+                rest = [self.eval_expr(e, env) for e in a1.array_elts]
         if fmt_av.const is None:
-            return join(arg_avs).without_const()
+            return join([fmt_av] + rest).without_const()
         fmt = fmt_av.const
         parts = []
         last = 0
@@ -1417,12 +1533,17 @@ class _JavaMethodInterpreter(object):
         for m in PRINTF_SPEC_RE.finditer(fmt):
             if m.start() > last:
                 parts.append(const_av(fmt[last:m.start()]))
-            conv = m.group(1)
+            conv = m.group("conv")
+            pos_str = m.group("pos")
             if conv in ("%", "n"):
                 parts.append(const_av("%" if conv == "%" else "\n"))
             else:
-                av = rest[idx] if idx < len(rest) else EMPTY
-                idx += 1
+                if pos_str is not None:
+                    p_idx = int(pos_str) - 1
+                    av = rest[p_idx] if 0 <= p_idx < len(rest) else EMPTY
+                else:
+                    av = rest[idx] if idx < len(rest) else EMPTY
+                    idx += 1
                 if conv in "doxXeEfgGaA":
                     av = av.cleanse((ALL,), "numeric String.format specifier `%%%s`" % conv, "type")
                 parts.append(av)

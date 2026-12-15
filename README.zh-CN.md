@@ -34,7 +34,7 @@
 - **极致轻量、零外部依赖**：纯 Python 3.9+ 标准库实现，免编译、免数据库、支持完全离线内网与金融隔离环境开箱即用。
 - **多语言可插拔内核**：内置 **Python**、**Java**（含 MyBatis XML/注解 `${}` vs `#{}`、DTO/Lombok getter-setter、`Interface → Impl` 多态、XXE 加固识别、静态 HTTP 攻击面测绘与 JAR 按需反编译）、**JavaScript** 与 **TypeScript** 完整引擎。
 - **一机三档，轻重自如**：日常 MR/PR 门禁 0 Token 毫秒级出结果；发版前或夜间全量一键开启 AI 对抗复核与双 Agent 深挖。
-- **商业级全链路证据与跨层溯源**：自动生成 20 位 SHA-256 稳定指纹、关联 **前端请求（Vue/React/TS）→ 网关路由（Spring Cloud Gateway / Zuul / Nginx）→ 后端 Controller → Service → Mapper/XML → 危险 Sink** 全栈调用链（含 Mermaid 与 Web UI 交互式 SVG 图谱）、±4 行高亮源码上下文与非武器化**安全验证契约**。
+- **商业级全链路证据、跨层溯源与复合利用链挖掘**：自动生成 20 位 SHA-256 稳定指纹、关联 **前端请求（Vue/React/TS）→ 网关路由（Spring Cloud Gateway / Zuul / Nginx）→ 后端 Controller → Service → Mapper/XML → 危险 Sink** 全栈调用链（含 Mermaid 与 Web UI 交互式 SVG 图谱）、±4 行高亮源码上下文、非武器化**安全验证契约**，并内置确定性**多步复合攻击链挖掘器（`precisa/attack_chains.py`）**，自动串联「越权/批量赋值提权 → 敏感接口」、「IDOR + 金额逻辑漏洞资金盗刷」、「未授权暴露 → 注入/RCE」、「SSRF → 内网横向」并在 Web 端「复合攻击链」标签页可视化展示。
 - **企业 SecOps 一站式适配**：原生适配本地 **GitLab**（SAST v15 + MR 去重评论 + `.gitlab-ci.yml`）、本地 **Jenkins**（JUnit XML + `Jenkinsfile`）、本地 **n8n**（CLI `--git-url`/`--format n8n`/`--exit-zero` + 异步 `/api/jobs` + 可导入工作流）与 SaaS **Jira Cloud**（REST API v3 ADF + JQL 指纹去重）。
 
 ---
@@ -74,34 +74,34 @@ flowchart TD
 
 | 语言 | 支持后缀 | 规则数 | 核心覆盖框架与企业能力 |
 |---|---|---:|---|
-| **Java** | `.java`、MyBatis `.xml` | 10 类 | Spring MVC/Boot、Servlet、JAX-RS、JDBC、`JdbcTemplate`、JPA、**MyBatis `${}` vs `#{}`**、**DTO/Lombok getter-setter**、**`Interface → Impl` 多态**、XXE 加固、SpEL `SimpleEvaluationContext`、SnakeYAML `SafeConstructor`、Jackson DefaultTyping、**HTTP 攻击面（`--surface`）**、CFR/`javap` JAR 反编译 |
+| **Java** | `.java`、MyBatis `.xml` | 14 类 | Spring MVC/Boot、Servlet、JAX-RS、JDBC、`JdbcTemplate`、JPA、**MyBatis `${}` vs `#{}`**、**DTO/Lombok getter-setter**、**`Interface → Impl` 与内部类局部解析**、XXE 加固、SpEL `SimpleEvaluationContext`、SnakeYAML `SafeConstructor`、Jackson DefaultTyping、**静态鉴权/CORS/JWT（`JAVA-AUTH`）**、**越权 IDOR（`JAVA-IDOR`）**、**批量赋值垂直提权（`JAVA-MASS-ASSIGN`）**、**金融业务逻辑与并发 TOCTOU（`JAVA-BIZ-LOGIC`）**、**HTTP 攻击面（`--surface`）**、CFR/`javap` JAR 反编译 |
 | **Python** | `.py` | 9 类 | Flask、Django、FastAPI、SQLAlchemy、Jinja2、YAML、Pickle、`subprocess`，含元组元素敏感跨模块函数摘要 |
 | **JavaScript / TypeScript** | `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs` | 9 类 | Express、Koa、Fastify、Node `child_process`/`fs`/`axios`/`fetch`、EJS/Pug、DOM `innerHTML`、模板字符串与解构、TS 安全原语类型 |
 
-**内置 28 条高置信度规则**：SQL 注入（CWE-89）、OS 命令注入（CWE-78）、代码/表达式注入（CWE-94/95）、不安全反序列化（CWE-502）、XXE（CWE-611）、路径穿越（CWE-22）、SSRF（CWE-918）、SSTI（CWE-1336）、XSS（CWE-79）、可选审计层硬编码密钥（CWE-798，`--audit`），以及 AI 辅助的缺失认证（CWE-306）与越权 IDOR（CWE-639）。
+**内置 32 条高置信度规则**：SQL 注入（CWE-89）、OS 命令注入（CWE-78）、代码/表达式注入（CWE-94/95）、不安全反序列化（CWE-502）、XXE（CWE-611）、路径穿越（CWE-22）、SSRF（CWE-918）、SSTI（CWE-1336）、XSS（CWE-79）、缺失鉴权/CORS/JWT 配置缺陷（CWE-306/CWE-942/CWE-347）、越权 IDOR（CWE-639）、批量赋值提权（CWE-915）、金融逻辑漏洞与 TOCTOU（CWE-840/CWE-362）、可选审计层硬编码密钥（CWE-798，`--audit`），并支持多步复合攻击链挖掘与 AI 深度复核。
 
 ---
 
 ## 基准评测与真实代码库实测
 
-### 130 用例多语言正负对抗基准（`python3 benchmark/run.py`）
+### 138 用例多语言正负对抗基准（`python3 benchmark/run.py`）
 
 | 语言 | 用例数 | TP | FP | TN | FN | Precision | Recall |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **Python** | 64 | 32 | 0 | 32 | 0 | **100%** | **100%** |
-| **Java**（含 MyBatis / DTO / Interface→Impl / XXE） | 42 | 21 | 0 | 21 | 0 | **100%** | **100%** |
+| **Java**（含 MyBatis / DTO / 鉴权 / IDOR / 批量赋值 / 金融逻辑） | 50 | 25 | 0 | 25 | 0 | **100%** | **100%** |
 | **JavaScript / TypeScript** | 24 | 12 | 0 | 12 | 0 | **100%** | **100%** |
-| **合计** | **130** | **65** | **0** | **65** | **0** | **100.00%** | **100.00%** |
+| **合计** | **138** | **69** | **0** | **69** | **0** | **100.00%** | **100.00%** |
 
 ### 权威第三方靶场盲测与真实代码库零误报实测
 
 | 评测仓库 / 权威基准 | 规模 | 解析错误 | 耗时 | 实测表现 |
 |---|---|---:|---:|---|
-| **OWASP BenchmarkJava** (v1.2，`cmdi`/`xss`/`pathtraver`/`sqli`) | **2,740 个 Java 文件**（1,478 评测用例） | **0** | 24.48 s | **0.0% 误报率（0 误报）** · **40.8% TPR** · **40.8% Youden**（`cmdi` 50.0%, `xss` 45.9%, `pathtraver` 43.6%, `sqli` 30.5%） |
-| **JoyChou93/java-sec-code**（Spring Boot + MyBatis） | **80 文件** | **0** | 0.19 s | **检出 37 个真漏洞**（覆盖 8 大类，MyBatis `${}` 全中且 `#{}` 零误报）+ 133 个 HTTP 端点 |
-| **Spring PetClinic**（健康 Spring Boot 标杆） | **50 文件** | **0** | 0.09 s | **0 误报** + 17 个端点测绘 |
+| **OWASP BenchmarkJava** (v1.2 完整 `src/main/java`，`cmdi`/`xss`/`pathtraver`/`sqli`) | **2,766 个 Java 文件**（1,478 评测用例） | **0** | 32.26 s | **0.00% 误报率（0 误报）** · **99.4% TPR** · **99.4% Youden**（`cmdi` 100.0%, `xss` 100.0%, `sqli` 100.0%, `pathtraver` 96.2%） |
+| **JoyChou93/java-sec-code**（Spring Boot + MyBatis） | **80 文件** | **0** | < 0.25 s | **检出 40 个真漏洞**（MyBatis `${}` 全中、`#{}` 零误报 + 3 个 `JAVA-AUTH` CORS/安全配置）+ **30 条复合攻击链** + 133 个 HTTP 端点 |
+| **Spring PetClinic**（健康 Spring Boot 标杆） | **50 文件** | **0** | < 0.1 s | **0 误报** + 0 条误报利用链 + 17 个端点测绘 |
 | **Python 3.9 标准库核心模块** | **498 文件** | **0** | 5.00 s | **0 误报**，自动跨 3 层复现 **CVE-2015-20107**（`mailcap.py:275`） |
-| **Precisa 自身源码与测试集** | **36 文件** | **0** | < 0.2 s | **0 误报**，**17/17 单元测试全部通过** |
+| **Precisa 自身源码与测试集** | **38 文件** | **0** | < 0.2 s | **0 误报**，**19/19 单元测试全部通过** |
 
 ---
 

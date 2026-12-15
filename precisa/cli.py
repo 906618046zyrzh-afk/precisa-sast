@@ -112,6 +112,22 @@ def _fmt_text(result, show_suppressed=False, show_surface=False, full_chain=Fals
                 rel(ep["file"]), ep["line"], anns
             ))
 
+    chains = result.get("attack_chains") or []
+    if chains and (full_chain or show_surface or any(c["category"] != "CHAIN-PREAUTH-INJ" for c in chains)):
+        lines.append("")
+        lines.append("--- Compound Vulnerability Attack Chains (%d chain(s)) ---" % len(chains))
+        for ch in chains[:15]:
+            lines.append("  [%s | %s | %s] %s" % (
+                ch["chain_id"], ch["severity"].upper(), ch["category"], ch["title"]
+            ))
+            lines.append("    Impact : %s" % ch["impact_summary"])
+            for st in ch.get("steps", []):
+                lines.append("      Step %d [%s]: %s (%s:%s)" % (
+                    st["order"], st["stage"].upper(), st["label"], rel(st["file"]), st["line"]
+                ))
+            for vp in ch.get("safe_verification_plan", []):
+                lines.append("    Verify : %s" % vp)
+
     if ai_report is not None:
         lines.append("")
         if not ai_report.get("enabled"):
@@ -269,6 +285,7 @@ def cmd_scan(args):
                 "files_scanned": res["files_scanned"],
                 "files_by_language": res.get("files_by_language", {}),
                 "findings": [f.to_dict() for f in active_findings],
+                "attack_chains": res.get("attack_chains", []),
             }
             if diff is not None:
                 payload["baseline_diff"] = {

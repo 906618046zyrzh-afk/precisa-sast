@@ -11,6 +11,7 @@ import os
 import re
 from collections import namedtuple
 
+from precisa.attack_chains import mine_attack_chains
 from precisa.custom_rules import CustomRulesRegistry
 from precisa.evidence import enrich_finding_evidence
 from precisa.fullstack import build_fullstack_topology
@@ -444,6 +445,7 @@ class ProjectAnalyzer(object):
             "attack_surface": all_surface,
         }
         result["fullstack_topology"] = build_fullstack_topology(root_dir, result)
+        result["attack_chains"] = mine_attack_chains(result)
         return result
 
     def _initial_func_env(self, fi, symbolic_params=True):

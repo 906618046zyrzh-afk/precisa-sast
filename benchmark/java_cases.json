@@ -208,5 +208,45 @@
     "file": "java_cases/tn_21_sqli_interface_impl_prepared.java",
     "rule": "JAVA-SQLI",
     "expected": false
+  },
+  {
+    "file": "java_cases/tp_22_auth_permit_all_admin.java",
+    "rule": "JAVA-AUTH",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_22_auth_protected_admin.java",
+    "rule": "JAVA-AUTH",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_23_idor_order_detail.java",
+    "rule": "JAVA-IDOR",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_23_idor_owner_checked.java",
+    "rule": "JAVA-IDOR",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_24_mass_assign_user_role.java",
+    "rule": "JAVA-MASS-ASSIGN",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_24_mass_assign_ignore_props.java",
+    "rule": "JAVA-MASS-ASSIGN",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_25_biz_logic_negative_transfer.java",
+    "rule": "JAVA-BIZ-LOGIC",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_25_biz_logic_validated_transfer.java",
+    "rule": "JAVA-BIZ-LOGIC",
+    "expected": false
   }
 ]

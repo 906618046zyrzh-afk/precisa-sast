@@ -194,6 +194,7 @@ def to_n8n_cli_json(scan_result, active_findings=None, scan_mode="full", diff=No
         "resolved_fingerprints": diff["resolved_fingerprints"] if diff is not None else [],
         "attack_surface": scan_result.get("attack_surface", []),
         "fullstack_topology": scan_result.get("fullstack_topology", {}),
+        "attack_chains": scan_result.get("attack_chains", []),
     }
     if deep_report is not None:
         out["exploration_graph"] = deep_report.get("exploration_graph", {})
@@ -224,9 +225,11 @@ def build_n8n_event(event_type, scan_result, scan_mode="full", diff=None, ai_rep
             "severity_counts": sev_counts,
             "suppressed_count": len(scan_result.get("suppressed", [])),
             "attack_surface_count": len(scan_result.get("attack_surface", [])),
+            "attack_chains_count": len(scan_result.get("attack_chains", [])),
         },
         "findings": f_dicts,
         "attack_surface": scan_result.get("attack_surface", []),
+        "attack_chains": scan_result.get("attack_chains", []),
     }
     if diff is not None:
         payload["baseline_diff"] = {

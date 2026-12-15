@@ -82,6 +82,38 @@ JAVA_RULES = {
         desc="A credential-like literal is hard-coded in Java source.",
         help="Load secrets from environment variables, Vault, or Spring externalized configuration.",
     ),
+    "JAVA-AUTH": dict(
+        name="JavaBrokenAuthOrSecurityConfig",
+        title="Missing/bypassed authentication or security misconfiguration (Java)",
+        cwe="CWE-306",
+        severity="high",
+        desc="A sensitive endpoint explicitly disables authentication or Spring Security/CORS/JWT is insecurely configured.",
+        help="Remove @PermitAll/@IgnoreAuth from sensitive endpoints, keep CSRF enabled with strict role checks, avoid wildcard CORS with credentials, and verify JWT signatures with Jwts.parserBuilder().",
+    ),
+    "JAVA-IDOR": dict(
+        name="JavaBrokenObjectLevelAuthorization",
+        title="Insecure Direct Object Reference / IDOR (Java)",
+        cwe="CWE-639",
+        severity="high",
+        desc="An HTTP endpoint uses a client-supplied resource ID directly for data access or mutation without verifying caller ownership/principal.",
+        help="Bind queries to the authenticated Principal/SecurityContext user ID (e.g., findByIdAndOwnerId) or verify ownership before returning/mutating the resource.",
+    ),
+    "JAVA-MASS-ASSIGN": dict(
+        name="JavaMassAssignmentPrivilegeEscalation",
+        title="Mass assignment / vertical privilege escalation (Java)",
+        cwe="CWE-915",
+        severity="high",
+        desc="Untrusted HTTP input is bound directly to an entity or copied via BeanUtils.copyProperties without excluding privileged fields (role/isAdmin/balance).",
+        help="Use dedicated request DTOs without privileged fields, @InitBinder setDisallowedFields, or pass explicit ignoreProperties to BeanUtils.copyProperties.",
+    ),
+    "JAVA-BIZ-LOGIC": dict(
+        name="JavaFinancialBusinessLogicFlaw",
+        title="Financial & business logic vulnerability (Java)",
+        cwe="CWE-840",
+        severity="high",
+        desc="A financial transaction accepts unvalidated amount/quantity (negative/zero bypass) or updates balances via non-transactional read-modify-write.",
+        help="Enforce strict positive bounds (@Positive / @DecimalMin + server-side > 0 checks) and wrap balance updates in @Transactional with pessimistic locking or atomic SQL.",
+    ),
 }
 
 JAVA_LOCAL_RULES = {"JAVA-CMDI", "JAVA-CODEI", "JAVA-SQLI", "JAVA-DESER", "JAVA-SSTI", "JAVA-XXE"}
@@ -196,7 +228,7 @@ JAVA_RECEIVER_PROPAGATORS = {
     "get", "getOrDefault", "remove", "first", "last", "next", "nextLine", "nextElement",
     "readLine", "readAllBytes", "toPath", "toFile", "toAbsolutePath", "normalize",
     "toCanonicalPath", "getCanonicalPath", "getAbsolutePath", "getPath",
-    "resolve", "getValue", "getOriginalFilename", "getName", "asText",
+    "resolve", "getValue", "getOriginalFilename", "getName", "asText", "getHeader", "nextToken", "toArray",
     "orElse", "orElseGet", "orElseThrow", "map", "flatMap", "getProperty",
     "getParameterNames", "getHeaderNames", "values", "keySet", "entrySet",
 }

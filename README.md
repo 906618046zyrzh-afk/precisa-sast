@@ -34,7 +34,7 @@ Instead of alerting on noisy syntactic patterns, Precisa runs cross-file fixpoin
 - **Zero External Dependencies**: Pure Python 3.9+ standard library. No build/compilation required, no database required, runs in air-gapped financial or enterprise environments out of the box.
 - **Multi-Language Engine**: Native AST & dataflow backends for **Python**, **Java** (including MyBatis XML/annotations, DTO/POJO getters, `Interface → Impl` polymorphism, XXE hardening, and on-demand JAR decompilation), **JavaScript**, and **TypeScript**.
 - **3-Tier Execution Model**: Light enough for millisecond `pre-commit`/MR gates, deep enough for adversarial IDOR & broken-auth discovery.
-- **Commercial-Grade Full-Chain Evidence**: Every finding ships with a stable SHA-256 fingerprint, matched **Frontend → Gateway (Spring Cloud Gateway / Zuul / Nginx) → Controller → Service → Mapper/XML → Sink** cross-layer lineage (with Mermaid & interactive Web UI SVG graphs), `±4`-line highlighted code context, and non-weaponized **Safe Verification Request Contracts**.
+- **Commercial-Grade Full-Chain Evidence & Attack-Chain Mining**: Every finding ships with a stable SHA-256 fingerprint, matched **Frontend → Gateway (Spring Cloud Gateway / Zuul / Nginx) → Controller → Service → Mapper/XML → Sink** cross-layer lineage (with Mermaid & interactive Web UI SVG graphs), `±4`-line highlighted code context, non-weaponized **Safe Verification Request Contracts**, and deterministic **Multi-Step Compound Attack Chains** (`precisa/attack_chains.py`, e.g., Mass Assignment/Auth Bypass → Privilege Escalation, IDOR + Financial Logic Abuse, Pre-Auth → Injection, SSRF → Internal Pivot).
 - **Enterprise SecOps Ready**: Native support for **GitLab** (SAST v15 + MR comments + `.gitlab-ci.yml`), **Jenkins** (JUnit XML + `Jenkinsfile`), **n8n** (`--git-url` + `--format n8n` + `--exit-zero` + async `/api/jobs` + importable workflow), and **Jira Cloud** (REST API v3 ADF + JQL fingerprint deduplication).
 
 ---
@@ -74,34 +74,34 @@ flowchart TD
 
 | Language | Extensions | Rules | Enterprise Capabilities |
 |---|---|---:|---|
-| **Java** | `.java`, MyBatis `.xml` | 10 | Spring MVC/Boot, Servlet, JAX-RS, JDBC, `JdbcTemplate`, JPA, **MyBatis `${}` vs `#{}`**, **DTO/Lombok getters**, **`Interface → Impl`**, XXE hardening, SpEL `SimpleEvaluationContext`, SnakeYAML `SafeConstructor`, Jackson DefaultTyping, **HTTP Attack Surface (`--surface`)**, CFR/`javap` JAR decompilation |
+| **Java** | `.java`, MyBatis `.xml` | 14 | Spring MVC/Boot, Servlet, JAX-RS, JDBC, `JdbcTemplate`, JPA, **MyBatis `${}` vs `#{}`**, **DTO/Lombok getters**, **`Interface → Impl` & inner-class resolution**, XXE hardening, SpEL `SimpleEvaluationContext`, SnakeYAML `SafeConstructor`, Jackson DefaultTyping, **Static Auth/CORS/JWT (`JAVA-AUTH`)**, **IDOR (`JAVA-IDOR`)**, **Mass Assignment (`JAVA-MASS-ASSIGN`)**, **Financial Logic & TOCTOU (`JAVA-BIZ-LOGIC`)**, **HTTP Attack Surface (`--surface`)**, CFR/`javap` JAR decompilation |
 | **Python** | `.py` | 9 | Flask, Django, FastAPI, SQLAlchemy, Jinja2, YAML, Pickle, `subprocess`, tuple-element-sensitive inter-procedural summaries |
 | **JavaScript / TypeScript** | `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs` | 9 | Express, Koa, Fastify, Node `child_process`/`fs`/`axios`/`fetch`, EJS/Pug, DOM `innerHTML`, template literals, destructuring, TS safe primitive annotations |
 
-**28 Built-In Rules**: SQL Injection (`CWE-89`), Command Injection (`CWE-78`), Code/Expression Injection (`CWE-94`/`CWE-95`), Unsafe Deserialization (`CWE-502`), XXE (`CWE-611`), Path Traversal (`CWE-22`), SSRF (`CWE-918`), SSTI (`CWE-1336`), XSS (`CWE-79`), and opt-in Audit Secrets (`CWE-798` via `--audit`), plus AI-assisted Missing Auth (`CWE-306`) & IDOR (`CWE-639`).
+**32 Built-In Rules**: SQL Injection (`CWE-89`), Command Injection (`CWE-78`), Code/Expression Injection (`CWE-94`/`CWE-95`), Unsafe Deserialization (`CWE-502`), XXE (`CWE-611`), Path Traversal (`CWE-22`), SSRF (`CWE-918`), SSTI (`CWE-1336`), XSS (`CWE-79`), Missing Auth / Broken Security Config / CORS / JWT (`CWE-306`/`CWE-942`/`CWE-347`), IDOR (`CWE-639`), Mass Assignment (`CWE-915`), Financial Business Logic & TOCTOU (`CWE-840`/`CWE-362`), and opt-in Audit Secrets (`CWE-798` via `--audit`), plus compound **Attack Chain Mining** & AI-assisted deep review.
 
 ---
 
 ## Benchmarks & Real-World Verification
 
-### 130-Case Multi-Language Adversarial Benchmark (`python3 benchmark/run.py`)
+### 138-Case Multi-Language Adversarial Benchmark (`python3 benchmark/run.py`)
 
 | Language | Cases | TP | FP | TN | FN | Precision | Recall |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **Python** | 64 | 32 | 0 | 32 | 0 | **100%** | **100%** |
-| **Java** (incl. MyBatis / DTO / Interface→Impl / XXE) | 42 | 21 | 0 | 21 | 0 | **100%** | **100%** |
+| **Java** (incl. MyBatis / DTO / Auth / IDOR / Mass-Assign / Biz-Logic) | 50 | 25 | 0 | 25 | 0 | **100%** | **100%** |
 | **JavaScript / TypeScript** | 24 | 12 | 0 | 12 | 0 | **100%** | **100%** |
-| **Total** | **130** | **65** | **0** | **65** | **0** | **100.00%** | **100.00%** |
+| **Total** | **138** | **69** | **0** | **69** | **0** | **100.00%** | **100.00%** |
 
 ### Third-Party Java Benchmarks & Real-World Zero-FP Validation
 
 | Repository / Benchmark | Scale | Parse Errors | Time | Result |
 |---|---|---:|---:|---|
-| **OWASP BenchmarkJava** (v1.2, 4 covered categories: `cmdi`, `xss`, `pathtraver`, `sqli`) | **2,740 Java files** (1,478 scored cases) | **0** | 24.48 s | **0.0% FPR (0 False Positives)** · **40.8% TPR** · **40.8% Youden** (`cmdi` 50.0%, `xss` 45.9%, `pathtraver` 43.6%, `sqli` 30.5%) |
-| **JoyChou93/java-sec-code** (Spring Boot + MyBatis) | **80 files** | **0** | 0.19 s | **37 proven findings** across 8 categories (incl. all `${}` MyBatis SQLi, 0 FP on `#{}`) + 133 endpoints |
-| **Spring PetClinic** (Healthy Spring Boot app) | **50 files** | **0** | 0.09 s | **0 False Positives** + 17 endpoints mapped |
+| **OWASP BenchmarkJava** (v1.2 full `src/main/java`, 4 covered categories: `cmdi`, `xss`, `pathtraver`, `sqli`) | **2,766 Java files** (1,478 scored cases) | **0** | 32.26 s | **0.00% FPR (0 False Positives)** · **99.4% TPR** · **99.4% Youden** (`cmdi` 100.0%, `xss` 100.0%, `sqli` 100.0%, `pathtraver` 96.2%) |
+| **JoyChou93/java-sec-code** (Spring Boot + MyBatis) | **80 files** | **0** | < 0.25 s | **40 proven findings** (incl. `${}` MyBatis SQLi + `JAVA-AUTH` CORS/security, 0 FP on `#{}`) + **30 compound attack chains** + 133 endpoints |
+| **Spring PetClinic** (Healthy Spring Boot app) | **50 files** | **0** | < 0.1 s | **0 False Positives** + 0 false chains + 17 endpoints mapped |
 | **Python 3.9 Standard Library** | **498 modules** | **0** | 5.00 s | **0 False Positives**, rediscovered **CVE-2015-20107** (`mailcap.py:275`) |
-| **Precisa Self-Scan & Test Suite** | **36 files** | **0** | < 0.2 s | **0 False Positives**, **17/17** unit & integration tests passing |
+| **Precisa Self-Scan & Test Suite** | **38 files** | **0** | < 0.2 s | **0 False Positives**, **19/19** unit & integration tests passing |
 
 ---
 
