@@ -227,6 +227,7 @@ def make_handler(scan_root):
                         "attack_surface": res.get("attack_surface", []),
                         "fullstack_topology": res.get("fullstack_topology", {}),
                         "attack_chains": res.get("attack_chains", []),
+                        "needs_review": res.get("needs_review", []),
                         "ai_review": ai_rep,
                         "sarif": to_sarif(res["findings"], base_dir=os.path.dirname(fp)),
                     })
@@ -267,6 +268,7 @@ def make_handler(scan_root):
                         "attack_surface": res.get("attack_surface", []),
                         "fullstack_topology": res.get("fullstack_topology", {}),
                         "attack_chains": res.get("attack_chains", []),
+                        "needs_review": res.get("needs_review", []),
                         "ai_review": ai_rep,
                         "deep_audit": deep_rep,
                         "sarif": to_sarif(res["findings"], base_dir=base),

@@ -60,6 +60,24 @@ FIN_MUTATE_METHODS = {
 TX_LOCK_HINTS = {
     "Transactional", "Lock", "tryLock", "unlock", "forUpdate", "SELECT_FOR_UPDATE", "PESSIMISTIC_WRITE",
 }
+SSO_ROUTE_RE = re.compile(
+    r"(?:sso|auto_?login|free_?login|quick_?login|login_?by_?(?:user|uid|token|name|id)|switch_?user|impersonate|cas/callback|oauth/callback)",
+    re.I,
+)
+SSO_ID_PARAM_RE = re.compile(
+    r"^(?:username|user_?name|user_?id|uid|account|login_?name|emp_?no|emp_?id|user|token|ticket)$",
+    re.I,
+)
+SSO_SESSION_ESTABLISH_METHODS = {
+    "setAttribute", "setAuthentication", "login", "doLogin",
+    "createToken", "generateToken", "issueToken", "buildToken", "sign",
+}
+SSO_VERIFY_METHODS = {
+    "verify", "validate", "checkPassword", "checkSign", "verifySign", "verifySignature",
+    "matches", "authenticate", "parseClaimsJws", "checkTicket", "validateTicket",
+    "getForObject", "getForEntity", "exchange", "execute", "openConnection", "verifyToken",
+}
+BYPASS_URI_EXTS = (".css", ".js", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".woff")
 ROUTE_ANNS = {
     "RequestMapping", "GetMapping", "PostMapping", "PutMapping",
     "DeleteMapping", "PatchMapping", "GET", "POST", "PUT", "DELETE", "PATCH",
@@ -398,6 +416,47 @@ def _audit_auth(file_infos, attack_surface, out):
                                         "Weak JWT HMAC key is vulnerable to offline brute-force forgery",
                                     ))
 
+                    # 2e) Insecure Filter/Interceptor URI substring/suffix auth bypass
+                    is_auth_filter = (
+                        mi.name in ("doFilter", "doFilterInternal", "preHandle")
+                        or any(_simple(i) in ("Filter", "HandlerInterceptor") for i in ci.decl.implements)
+                        or _simple(ci.decl.extends or "") == "OncePerRequestFilter"
+                    )
+                    if is_auth_filter:
+                        for n in nodes:
+                            if not isinstance(n, jp.IfStmt):
+                                continue
+                            then_nodes = list(_iter_ast(n.then_body))
+                            passes_auth = any(
+                                (isinstance(tn, jp.CallExpr) and isinstance(tn.callee, jp.MemberAccess) and tn.callee.attr == "doFilter")
+                                or (isinstance(tn, jp.ReturnStmt) and isinstance(tn.value, jp.Literal) and tn.value.value is True)
+                                for tn in then_nodes
+                            )
+                            if not passes_auth:
+                                continue
+                            for cn in _iter_ast(n.test):
+                                if isinstance(cn, jp.CallExpr) and isinstance(cn.callee, jp.MemberAccess) and cn.args:
+                                    cm = cn.callee.attr
+                                    a0 = cn.args[0]
+                                    if isinstance(a0, jp.Literal) and a0.lit_kind == "str":
+                                        val = str(a0.value)
+                                        if (cm == "contains" and val.startswith("/")) or (
+                                            cm == "endsWith" and val.lower().endswith(BYPASS_URI_EXTS)
+                                        ):
+                                            step = Step(
+                                                fi.filepath, cn.line, 1,
+                                                "Auth filter skips authentication via raw URI `.%s(%r)` (bypassable via path/matrix params)" % (cm, val),
+                                            )
+                                            out.append(_make_finding(
+                                                "JAVA-AUTH", fi.filepath, cn.line, 1,
+                                                "AuthFilter.%s(%r)" % (cm, val),
+                                                "%s.%s" % (ci.name, mi.name),
+                                                [step],
+                                                "Authentication interceptor uses `.%s(%r)` on request URI to skip auth checks" % (cm, val),
+                                                "Callers can append path segments or matrix parameters matching %r to bypass authentication" % val,
+                                            ))
+                                            break
+
 
 def _audit_idor(ci, mi, http_meta, callees, out):
     http_method, route_path, _cls_anns = http_meta
@@ -640,6 +699,43 @@ def _audit_biz_logic(ci, mi, http_meta, callees, out):
         ))
 
 
+def _audit_sso_bypass(ci, mi, http_meta, callees, out):
+    http_method, route_path, _cls_anns = http_meta
+    if not (SSO_ROUTE_RE.search(route_path) or SSO_ROUTE_RE.search(mi.name)):
+        return
+
+    id_params = [p.name for p in mi.decl.params if SSO_ID_PARAM_RE.match(p.name)]
+    all_ms = [mi] + callees
+    calls, _idents, _strs, nodes = _collect_method_tokens(all_ms)
+
+    if not id_params:
+        for n in nodes:
+            if isinstance(n, jp.CallExpr) and isinstance(n.callee, jp.MemberAccess) and n.callee.attr == "getParameter":
+                if n.args and isinstance(n.args[0], jp.Literal) and SSO_ID_PARAM_RE.match(str(n.args[0].value)):
+                    id_params.append(str(n.args[0].value))
+    if not id_params:
+        return
+
+    est_calls = calls & SSO_SESSION_ESTABLISH_METHODS
+    if not est_calls:
+        return
+
+    if any(c in SSO_VERIFY_METHODS or any(k in c.lower() for k in ("verify", "validate", "checksign", "checkpass", "authenticate")) for c in calls):
+        return
+
+    est_name = sorted(est_calls)[0]
+    s1 = Step(mi.file_info.filepath, mi.decl.line, 1, "SSO/auto-login endpoint `%s %s` accepts identity `%s`" % (http_method, route_path, id_params[0]))
+    s2 = Step(mi.file_info.filepath, mi.decl.line, 1, "Establishes session/token via `%s(...)` without signature, password, or IdP ticket verification" % est_name)
+    out.append(_make_finding(
+        "JAVA-SSO-BYPASS", mi.file_info.filepath, mi.decl.line, 1,
+        "%s.%s -> %s" % (ci.name, mi.name, est_name),
+        "HTTP identity `%s` on %s %s" % (id_params[0], http_method, route_path),
+        [s1, s2],
+        "Client-supplied identity `%s` directly creates authenticated session/token via `%s`" % (id_params[0], est_name),
+        "No password, HMAC/JWT signature, or server-to-server IdP ticket verification guards session issuance",
+    ))
+
+
 def run_java_biz_audit(file_infos, classes_by_name, attack_surface):
     """Run deterministic Zero-FP Auth, IDOR, Mass Assignment & Financial Business Logic checks."""
     out = []
@@ -670,6 +766,7 @@ def run_java_biz_audit(file_infos, classes_by_name, attack_surface):
                     _audit_idor(ci, mi, http_meta, callees, batch)
                     _audit_mass_assign(ci, mi, http_meta, callees, classes_by_name, batch)
                     _audit_biz_logic(ci, mi, http_meta, callees, batch)
+                    _audit_sso_bypass(ci, mi, http_meta, callees, batch)
                     for f in batch:
                         _emit_unique(f)
     return out

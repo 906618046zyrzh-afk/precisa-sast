@@ -39,6 +39,17 @@ from precisa.taint import ALL, EMPTY, HOST_FIXED_RE, SSRF_RULES, AV, Flow, Step,
 
 JavaParamSink = namedtuple("JavaParamSink", "param_idx param_flow rule_id file line col sink_name")
 PRINTF_SPEC_RE = re.compile(r"%(?:(?P<pos>\d+)\$)?[-+# 0,(]*(?:\d+)?(?:\.\d+)?(?P<conv>[bBhHsScCdoxXeEfgGaAtT%n])")
+STRONG_SQL_CLAUSE_RE = re.compile(
+    r"\b(?:SELECT\b.+\bFROM|INSERT\s+INTO|UPDATE\s+[A-Za-z0-9_.]+\s+SET|DELETE\s+FROM|ORDER\s+BY|GROUP\s+BY|WHERE\s+[A-Za-z0-9_.]+\s*(?:=|LIKE|IN))\b",
+    re.I | re.S,
+)
+PRIVATE_SQL_METHOD_RE = re.compile(r"(?:sql|query|exec|select|update|delete|insert|fetch)", re.I)
+NON_SQL_HELPER_METHODS = {
+    "log", "info", "debug", "warn", "error", "trace", "format", "printf", "println", "print",
+    "write", "append", "getForObject", "getForEntity", "postForObject", "postForEntity",
+    "getParameter", "getHeader", "setHeader", "replace", "replaceAll", "matches", "startsWith",
+    "endsWith", "contains", "split", "substring", "indexOf", "equals", "add", "put", "get", "remove",
+}
 
 
 class JavaFunctionSummary(object):
@@ -1461,6 +1472,18 @@ class _JavaMethodInterpreter(object):
             if mname in ("decode", "decodeBase64", "encode", "encodeBase64", "encodeBase64String",
                          "encodeBase64URLSafeString", "encodeToString", "decodeBuffer") and arg_avs:
                 return arg_avs[0].step(_step(self.fp, node, "encoding transform `.%s()`" % mname))
+
+            # Semantic auto-discovery of private/SDK SQL wrapper sinks (e.g. dbUtil.execSqlQueryToMap(sql, params))
+            if (arg_avs and PRIVATE_SQL_METHOD_RE.search(mname) and mname not in NON_SQL_HELPER_METHODS
+                    and (recv_name or "") not in ("log", "logger", "System", "out", "err", "String", "Pattern")):
+                sql_av = arg_avs[0]
+                joined_frags = " ".join(sql_av.frags) if sql_av.frags else ""
+                if joined_frags and STRONG_SQL_CLAUSE_RE.search(joined_frags):
+                    extra_tainted = any(a.tainted for a in arg_avs[1:])
+                    sink_label = "%s.%s (private SQL wrapper)" % (recv_type or recv_name or "CustomDAO", mname)
+                    self._emit_sink("JAVA-SQLI", node, sink_label, sql_av,
+                                    reachable=reachable, extra_tainted_args=extra_tainted)
+                    return EMPTY
 
             # Standard Java propagators on receiver / args
             parts = []

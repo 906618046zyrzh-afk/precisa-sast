@@ -1,4 +1,6 @@
-"""Static Java HTTP Attack Surface & Permission Hierarchy Mapper (Spring / JAX-RS / Servlet)."""
+"""Static Java HTTP Attack Surface, Global Whitelist & Pre-Auth/Post-Auth Exposure Mapper."""
+import re
+
 from precisa.languages.java import parser as jp
 from precisa.languages.java.rules import JAVA_SAFE_TYPES, WEB_PARAM_ANNOTATIONS, WEB_ROUTE_ANNOTATIONS
 
@@ -61,8 +63,108 @@ def _join_paths(prefix, sub):
     return full
 
 
+def _iter_ast(node):
+    if node is None:
+        return
+    if isinstance(node, list):
+        for item in node:
+            for sub in _iter_ast(item):
+                yield sub
+        return
+    if not isinstance(node, jp.Node):
+        return
+    yield node
+    for val in node.__dict__.values():
+        if isinstance(val, (jp.Node, list)):
+            for sub in _iter_ast(val):
+                yield sub
+
+
+def _ant_match(path, pattern):
+    """Match an HTTP route path against Spring/Shiro Ant-style whitelist patterns."""
+    p = "/" + str(path or "").strip("/")
+    pat = "/" + str(pattern or "").strip("/")
+    if pat in ("/**", "/*", "/"):
+        return True if pat != "/" else (p == "/")
+    rx = re.escape(pat)
+    rx = rx.replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
+    return bool(re.match("^" + rx + "$", p))
+
+
+def extract_java_auth_whitelists(file_infos):
+    """Extract global auth-framework presence & whitelist routes (Spring Security / Interceptor / Shiro)."""
+    whitelists = []
+    has_global_auth = False
+
+    for fi in file_infos:
+        for ci in fi.classes.values():
+            cls_anns = {_simple(a.name) for a in ci.decl.annotations}
+            if cls_anns & {"EnableWebSecurity", "EnableGlobalMethodSecurity", "EnableMethodSecurity"}:
+                has_global_auth = True
+            if _simple(ci.decl.extends or "") in ("WebSecurityConfigurerAdapter", "OncePerRequestFilter"):
+                has_global_auth = True
+            if any(_simple(i) in ("HandlerInterceptor", "Filter", "WebMvcConfigurer") for i in ci.decl.implements):
+                if any(k in ci.name.lower() for k in ("auth", "login", "sec", "jwt", "token", "perm", "shiro", "interceptor")):
+                    has_global_auth = True
+
+            for mlist in ci.methods.values():
+                for mi in mlist:
+                    if mi.decl.body is None:
+                        continue
+                    for p in mi.decl.params:
+                        if _simple(p.type_name) in ("HttpSecurity", "WebSecurity", "InterceptorRegistry"):
+                            has_global_auth = True
+                    for n in _iter_ast(mi.decl.body):
+                        if not isinstance(n, jp.CallExpr) or not isinstance(n.callee, jp.MemberAccess):
+                            continue
+                        m = n.callee.attr
+                        # 1) Spring Security: .antMatchers("/open/**", ...).permitAll() / .ignoring().antMatchers(...)
+                        if m == "permitAll" and isinstance(n.callee.obj, jp.CallExpr):
+                            inner = n.callee.obj
+                            if isinstance(inner.callee, jp.MemberAccess) and inner.callee.attr in (
+                                "antMatchers", "requestMatchers", "mvcMatchers"
+                            ):
+                                has_global_auth = True
+                                for a in inner.args:
+                                    if isinstance(a, jp.Literal) and a.lit_kind == "str":
+                                        whitelists.append({
+                                            "pattern": a.value,
+                                            "mechanism": "spring_security_permitAll",
+                                            "file": fi.filepath,
+                                            "line": n.line,
+                                        })
+                        # 2) Spring MVC Interceptor: .excludePathPatterns("/sso/**", "/public/**")
+                        elif m == "excludePathPatterns":
+                            has_global_auth = True
+                            for a in n.args:
+                                if isinstance(a, jp.Literal) and a.lit_kind == "str":
+                                    whitelists.append({
+                                        "pattern": a.value,
+                                        "mechanism": "spring_interceptor_exclude",
+                                        "file": fi.filepath,
+                                        "line": n.line,
+                                    })
+                        # 3) Apache Shiro: map.put("/public/**", "anon")
+                        elif m == "put" and len(n.args) >= 2:
+                            a0, a1 = n.args[0], n.args[1]
+                            if (isinstance(a0, jp.Literal) and a0.lit_kind == "str"
+                                    and isinstance(a1, jp.Literal) and a1.lit_kind == "str"):
+                                if a1.value == "anon":
+                                    has_global_auth = True
+                                    whitelists.append({
+                                        "pattern": a0.value,
+                                        "mechanism": "shiro_anon",
+                                        "file": fi.filepath,
+                                        "line": n.line,
+                                    })
+                                elif a1.value in ("authc", "user", "jwt"):
+                                    has_global_auth = True
+    return whitelists, has_global_auth
+
+
 def extract_java_attack_surface(file_infos):
-    """Extract all HTTP endpoints and their static authorization metadata across indexed Java files."""
+    """Extract all HTTP endpoints, static auth metadata, and Pre-Auth / Post-Auth exposure."""
+    whitelists, has_global_auth = extract_java_auth_whitelists(file_infos)
     endpoints = []
     for fi in file_infos:
         for ci in fi.classes.values():
@@ -105,12 +207,28 @@ def extract_java_attack_surface(file_infos):
                     if http_method is None:
                         continue
 
+                    full_path = _join_paths(cls_prefix, sub_path)
+                    wl_hit = None
+                    for wl in whitelists:
+                        if _ant_match(full_path, wl["pattern"]):
+                            wl_hit = wl
+                            break
+
                     if m_public:
                         auth_level = "public_explicit"
                     elif m_protect:
                         auth_level = "annotated_protected"
+                    elif wl_hit is not None:
+                        auth_level = "public_whitelist"
                     else:
                         auth_level = "unannotated_review"
+
+                    if auth_level in ("public_explicit", "public_whitelist"):
+                        exposure = "pre_auth"
+                    elif auth_level == "annotated_protected" or has_global_auth:
+                        exposure = "post_auth"
+                    else:
+                        exposure = "unknown_review"
 
                     params_meta = []
                     for p in mi.decl.params:
@@ -126,12 +244,14 @@ def extract_java_attack_surface(file_infos):
                     endpoints.append({
                         "language": "java",
                         "http_method": http_method,
-                        "path": _join_paths(cls_prefix, sub_path),
+                        "path": full_path,
                         "controller": ci.qualname,
                         "handler": mi.name,
                         "file": fi.filepath,
                         "line": mi.decl.line,
                         "auth_level": auth_level,
+                        "exposure": exposure,
+                        "whitelist_match": wl_hit,
                         "auth_annotations": m_protect + m_public,
                         "params": params_meta,
                     })

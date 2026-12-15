@@ -248,5 +248,25 @@
     "file": "java_cases/tn_25_biz_logic_validated_transfer.java",
     "rule": "JAVA-BIZ-LOGIC",
     "expected": false
+  },
+  {
+    "file": "java_cases/tp_26_sqli_private_sdk_wrapper.java",
+    "rule": "JAVA-SQLI",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_26_sqli_private_sdk_parameterized.java",
+    "rule": "JAVA-SQLI",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_27_sso_auto_login_bypass.java",
+    "rule": "JAVA-SSO-BYPASS",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_27_sso_verified_ticket_login.java",
+    "rule": "JAVA-SSO-BYPASS",
+    "expected": false
   }
 ]

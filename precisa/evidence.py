@@ -138,6 +138,8 @@ def match_entrypoint(finding, attack_surface):
         "controller": best.get("controller"),
         "handler": best.get("handler"),
         "auth_level": best.get("auth_level"),
+        "exposure": best.get("exposure", "unknown_review"),
+        "whitelist_match": best.get("whitelist_match"),
         "auth_annotations": best.get("auth_annotations", []),
     }
 

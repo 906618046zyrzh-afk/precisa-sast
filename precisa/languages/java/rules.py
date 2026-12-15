@@ -114,6 +114,14 @@ JAVA_RULES = {
         desc="A financial transaction accepts unvalidated amount/quantity (negative/zero bypass) or updates balances via non-transactional read-modify-write.",
         help="Enforce strict positive bounds (@Positive / @DecimalMin + server-side > 0 checks) and wrap balance updates in @Transactional with pessimistic locking or atomic SQL.",
     ),
+    "JAVA-SSO-BYPASS": dict(
+        name="JavaSsoOrArbitraryLoginBypass",
+        title="SSO auto-login / arbitrary user authentication bypass (Java)",
+        cwe="CWE-287",
+        severity="critical",
+        desc="An SSO, auto-login, or switch-user endpoint establishes a login session or issues an auth token from a client-controlled user identifier without signature, password, or IdP ticket verification.",
+        help="Cryptographically verify SSO assertions/HMAC signatures or validate tickets server-to-server against the trusted Identity Provider before creating a session or issuing JWTs.",
+    ),
 }
 
 JAVA_LOCAL_RULES = {"JAVA-CMDI", "JAVA-CODEI", "JAVA-SQLI", "JAVA-DESER", "JAVA-SSTI", "JAVA-XXE"}

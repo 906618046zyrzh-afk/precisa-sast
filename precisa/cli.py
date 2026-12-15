@@ -63,8 +63,9 @@ def _fmt_text(result, show_suppressed=False, show_surface=False, full_chain=Fals
             lines.append("    Location : %s:%d:%d -> %s" % (rel(f.file), f.line, f.col, f.sink_name))
             if getattr(f, "entrypoint", None):
                 ep = f.entrypoint
-                lines.append("    Entry    : %s %s (%s.%s | auth=%s)" % (
-                    ep.get("http_method"), ep.get("path"), ep.get("controller"),
+                exp_tag = str(ep.get("exposure", "unknown_review")).upper()
+                lines.append("    Entry    : [%s] %s %s (%s.%s | auth=%s)" % (
+                    exp_tag, ep.get("http_method"), ep.get("path"), ep.get("controller"),
                     ep.get("handler"), ep.get("auth_level")
                 ))
             if f.sink_code:
@@ -127,6 +128,16 @@ def _fmt_text(result, show_suppressed=False, show_surface=False, full_chain=Fals
                 ))
             for vp in ch.get("safe_verification_plan", []):
                 lines.append("    Verify : %s" % vp)
+
+    nr = result.get("needs_review") or []
+    if nr and (full_chain or show_surface or show_suppressed):
+        lines.append("")
+        lines.append("--- Needs-Review Queue (%d non-blocking candidate(s) for security/LLM triage) ---" % len(nr))
+        for item in nr[:20]:
+            lines.append("  [%s | %s] %s (%s:%s) — %s" % (
+                item["priority"].upper(), item["category"], item["title"],
+                rel(item["file"]), item["line"], item["reason"]
+            ))
 
     if ai_report is not None:
         lines.append("")
@@ -286,6 +297,7 @@ def cmd_scan(args):
                 "files_by_language": res.get("files_by_language", {}),
                 "findings": [f.to_dict() for f in active_findings],
                 "attack_chains": res.get("attack_chains", []),
+                "needs_review": res.get("needs_review", []),
             }
             if diff is not None:
                 payload["baseline_diff"] = {

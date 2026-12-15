@@ -66,9 +66,11 @@ def mine_attack_chains(scan_result, max_chains=50):
         by_rule.setdefault(fd.get("rule_id", ""), []).append(fd)
 
     auth_f = by_rule.get("JAVA-AUTH", [])
+    sso_f = by_rule.get("JAVA-SSO-BYPASS", [])
     mass_f = by_rule.get("JAVA-MASS-ASSIGN", [])
     idor_f = by_rule.get("JAVA-IDOR", [])
     biz_f = by_rule.get("JAVA-BIZ-LOGIC", [])
+    path_f = [fd for fd in findings if fd.get("rule_id", "").endswith("-PATH")]
     ssrf_f = [fd for fd in findings if fd.get("rule_id", "").endswith("-SSRF")]
     admin_eps = [
         ep for ep in surface
@@ -77,8 +79,84 @@ def mine_attack_chains(scan_result, max_chains=50):
         )
     ]
 
+    # 0) Causal State Graph: Pre-Auth SSO/Arbitrary Login (writes: session_auth) -> Post-Auth Critical/High Sink (reads: session_auth)
+    post_auth_targets = [
+        fd for fd in findings
+        if fd.get("rule_id") not in ("JAVA-SSO-BYPASS", "JAVA-AUTH")
+        and ((fd.get("entrypoint") or {}).get("exposure") == "post_auth"
+             or fd.get("rule_id", "").endswith(("-SQLI", "-CMDI", "-CODEI", "-DESER", "-XXE", "-IDOR", "-BIZ-LOGIC")))
+    ]
+    for sf in sso_f[:10]:
+        if post_auth_targets:
+            tgt = post_auth_targets[0]
+            tgt_ep = tgt.get("entrypoint") or {}
+            steps = [
+                {"stage": "entry", "label": "Pre-Auth Caller -> %s" % _finding_loc(sf),
+                 "file": sf["file"], "line": sf["line"], "rule_id": sf["rule_id"], "detail": sf.get("source", "")},
+                {"stage": "bypass", "label": "SSO Forgery Writes session_auth (%s)" % sf["rule_id"],
+                 "file": sf["file"], "line": sf["line"], "rule_id": sf["rule_id"], "detail": "Write-Set: {session_auth}"},
+                {"stage": "escalate", "label": "Post-Auth Sink Reads session_auth (%s)" % _finding_loc(tgt),
+                 "file": tgt["file"], "line": tgt["line"], "rule_id": tgt["rule_id"],
+                 "detail": "Read-Set: {session_auth} -> %s %s" % (tgt_ep.get("http_method", ""), tgt_ep.get("path", tgt.get("sink", "")))},
+                {"stage": "impact", "label": "Full Pre-Auth Account Takeover + %s" % tgt["rule_id"],
+                 "file": tgt["file"], "line": tgt["line"], "rule_id": tgt["rule_id"],
+                 "detail": "Causal edge: session_auth minted via SSO bypass unlocks authenticated sink"},
+            ]
+            _add_chain(
+                "CHAIN-SSO-TO-POSTAUTH",
+                "Causal Chain: Pre-Auth SSO Bypass -> Post-Auth %s" % tgt["title"],
+                "critical",
+                "Unverified SSO/auto-login (%s) mints an arbitrary authenticated session (`writes: session_auth`), turning post-auth %s (%s) into a pre-auth critical breach." % (
+                    _finding_loc(sf), tgt["rule_id"], _finding_loc(tgt)
+                ),
+                [sf.get("fingerprint", ""), tgt.get("fingerprint", "")],
+                [sf["rule_id"], tgt["rule_id"]],
+                steps,
+                [
+                    "Causal Check 1: Verify %s rejects unsigned/unverified <IDENTITY_PLACEHOLDER> tokens before issuing a session." % _finding_loc(sf),
+                    "Causal Check 2: Remediate downstream %s (%s) even for authenticated users (defense in depth)." % (_finding_loc(tgt), tgt["cwe"]),
+                ],
+            )
+            chains[-1]["causal_edge"] = {"resource": "session_auth", "writer": _finding_loc(sf), "reader": _finding_loc(tgt)}
+
+    # 0b) Causal State Graph: File Write / Upload (writes: filesystem) -> File Read / Exec / Deser (reads: filesystem)
+    file_writers = [f for f in path_f if any(k in (f.get("sink", "") + " " + f.get("code", "")).lower() for k in ("write", "outputstream", "upload", "copy", "create"))]
+    file_readers = [f for f in findings if f not in file_writers and (
+        f.get("rule_id", "").endswith(("-CODEI", "-DESER", "-SSTI", "-CMDI"))
+        or (f.get("rule_id", "").endswith("-PATH") and any(k in (f.get("sink", "") + " " + f.get("code", "")).lower() for k in ("read", "inputstream", "open")))
+    )]
+    if file_writers and file_readers:
+        fw, fr = file_writers[0], file_readers[0]
+        steps = [
+            {"stage": "entry", "label": "File Write Input -> %s" % _finding_loc(fw),
+             "file": fw["file"], "line": fw["line"], "rule_id": fw["rule_id"], "detail": fw.get("source", "")},
+            {"stage": "bypass", "label": "Arbitrary File Write (%s)" % _finding_loc(fw),
+             "file": fw["file"], "line": fw["line"], "rule_id": fw["rule_id"], "detail": "Write-Set: {filesystem}"},
+            {"stage": "escalate", "label": "Downstream Consumer (%s)" % _finding_loc(fr),
+             "file": fr["file"], "line": fr["line"], "rule_id": fr["rule_id"], "detail": "Read-Set: {filesystem}"},
+            {"stage": "impact", "label": "Filesystem Causal Chain -> %s" % fr["rule_id"],
+             "file": fr["file"], "line": fr["line"], "rule_id": fr["rule_id"],
+             "detail": "Causal edge: untrusted filesystem write feeds secondary read/execution sink"},
+        ]
+        _add_chain(
+            "CHAIN-CAUSAL-STATE",
+            "Causal State Chain: File Write (%s) -> %s" % (_finding_loc(fw), fr["title"]),
+            "critical",
+            "Untrusted filesystem write (`writes: filesystem` at %s) can poison artifacts consumed by %s (%s)." % (
+                _finding_loc(fw), fr["rule_id"], _finding_loc(fr)
+            ),
+            [fw.get("fingerprint", ""), fr.get("fingerprint", "")],
+            [fw["rule_id"], fr["rule_id"]],
+            steps,
+            [
+                "Restrict upload/write destinations via canonical path containment and non-executable storage directory.",
+                "Harden downstream consumer %s (%s) against untrusted file content." % (_finding_loc(fr), fr["cwe"]),
+            ],
+        )
+        chains[-1]["causal_edge"] = {"resource": "filesystem", "writer": _finding_loc(fw), "reader": _finding_loc(fr)}
+
     # 1) Mass Assignment / Auth Bypass -> Privilege Escalation -> Privileged / Secondary Sink
-    priv_enablers = mass_f + auth_f
+    priv_enablers = mass_f + auth_f + sso_f
     secondary_targets = idor_f + biz_f + [
         fd for fd in findings if fd.get("rule_id", "").endswith(("-SQLI", "-CMDI", "-CODEI", "-DESER", "-PATH"))
     ]
@@ -251,7 +329,7 @@ def mine_attack_chains(scan_result, max_chains=50):
         if not rid.endswith(("-SQLI", "-CMDI", "-CODEI", "-DESER", "-XXE", "-SSTI", "-PATH")):
             continue
         ep = fd.get("entrypoint")
-        if not ep or ep.get("auth_level") not in ("public_explicit", "unannotated_review"):
+        if not ep or ep.get("exposure") == "post_auth" or ep.get("auth_level") not in ("public_explicit", "public_whitelist", "unannotated_review"):
             continue
         steps = []
         fc_nodes = (fd.get("full_stack_chain") or {}).get("nodes") or []
@@ -299,3 +377,77 @@ def mine_attack_chains(scan_result, max_chains=50):
     for i, c in enumerate(chains[:max_chains], 1):
         c["chain_id"] = "CHAIN-%03d" % i
     return chains[:max_chains]
+
+
+def build_needs_review_queue(scan_result, max_items=40):
+    """Build Tier-2 'Needs-Review' triage queue without polluting 0-FP Confirmed CI findings.
+
+    Collects high-value security review candidates that do NOT block CI:
+      1) Pre-auth whitelisted mutating endpoints (POST/PUT/DELETE/PATCH) without explicit auth protection
+      2) Unannotated sensitive mutating endpoints when no global auth config is detected
+      3) Suppressed high-risk sinks whose suppression came from local-scope (worth human/LLM check in web apps)
+    """
+    queue = []
+    seen = set()
+    surface = list(scan_result.get("attack_surface") or [])
+    suppressed = list(scan_result.get("suppressed") or [])
+
+    for ep in surface:
+        if len(queue) >= max_items:
+            break
+        path = ep.get("path", "")
+        method = ep.get("http_method", "GET")
+        exposure = ep.get("exposure", "unknown_review")
+        auth_level = ep.get("auth_level", "unannotated_review")
+        is_mut = method in ("POST", "PUT", "DELETE", "PATCH")
+        is_sens = any(k in path.lower() for k in ("admin", "user", "order", "pay", "transfer", "withdraw", "account", "role", "export", "delete", "config"))
+
+        if auth_level == "public_whitelist" and (is_mut or is_sens):
+            key = ("wl", ep.get("file"), ep.get("line"))
+            if key not in seen:
+                seen.add(key)
+                wl = ep.get("whitelist_match") or {}
+                queue.append({
+                    "category": "PRE_AUTH_WHITELIST_ENDPOINT",
+                    "priority": "high",
+                    "title": "Whitelisted Pre-Auth Endpoint: %s %s" % (method, path),
+                    "file": ep.get("file", ""),
+                    "line": ep.get("line", 1),
+                    "endpoint": "%s %s (%s.%s)" % (method, path, ep.get("controller", ""), ep.get("handler", "")),
+                    "reason": "Matched global whitelist pattern %r (%s); verify whether anonymous access is intentional." % (
+                        wl.get("pattern", ""), wl.get("mechanism", "whitelist")
+                    ),
+                })
+        elif exposure == "unknown_review" and is_mut and is_sens:
+            key = ("unann", ep.get("file"), ep.get("line"))
+            if key not in seen:
+                seen.add(key)
+                queue.append({
+                    "category": "UNANNOTATED_SENSITIVE_MUTATION",
+                    "priority": "medium",
+                    "title": "Unannotated Sensitive Route: %s %s" % (method, path),
+                    "file": ep.get("file", ""),
+                    "line": ep.get("line", 1),
+                    "endpoint": "%s %s (%s.%s)" % (method, path, ep.get("controller", ""), ep.get("handler", "")),
+                    "reason": "State-changing sensitive route lacks method-level auth annotation and no global auth config was indexed.",
+                })
+
+    for sp in suppressed:
+        if len(queue) >= max_items:
+            break
+        sd = _fd(sp)
+        if sd.get("failed_stage") == "2:source_scope":
+            key = ("scope", sd.get("file"), sd.get("line"), sd.get("rule_id"))
+            if key not in seen:
+                seen.add(key)
+                queue.append({
+                    "category": "LOCAL_SCOPE_CANDIDATE",
+                    "priority": "medium",
+                    "title": "%s local-input candidate @ %s" % (sd.get("rule_id"), _finding_loc(sd)),
+                    "file": sd.get("file", ""),
+                    "line": sd.get("line", 1),
+                    "endpoint": sd.get("sink", ""),
+                    "reason": sd.get("reason", "Local source outside remote CI threat model; verify if reachable in deployment."),
+                })
+
+    return queue

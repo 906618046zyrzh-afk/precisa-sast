@@ -11,7 +11,7 @@ import os
 import re
 from collections import namedtuple
 
-from precisa.attack_chains import mine_attack_chains
+from precisa.attack_chains import build_needs_review_queue, mine_attack_chains
 from precisa.custom_rules import CustomRulesRegistry
 from precisa.evidence import enrich_finding_evidence
 from precisa.fullstack import build_fullstack_topology
@@ -446,6 +446,7 @@ class ProjectAnalyzer(object):
         }
         result["fullstack_topology"] = build_fullstack_topology(root_dir, result)
         result["attack_chains"] = mine_attack_chains(result)
+        result["needs_review"] = build_needs_review_queue(result)
         return result
 
     def _initial_func_env(self, fi, symbolic_params=True):

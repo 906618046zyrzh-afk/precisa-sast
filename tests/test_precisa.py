@@ -913,6 +913,71 @@ class TestPrecisaEngine(unittest.TestCase):
             n8n_out = to_n8n_cli_json(res, base_dir=td)
             self.assertTrue(len(n8n_out["attack_chains"]) >= 2)
 
+    def test_private_sql_sink_global_whitelist_sso_bypass_causal_chain_and_triage(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "WebAuthConfig.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.context.annotation.*;\n"
+                    "@Configuration\n"
+                    "public class WebAuthConfig implements WebMvcConfigurer {\n"
+                    "    public void addInterceptors(InterceptorRegistry registry) {\n"
+                    "        registry.addInterceptor(new CorpAuthInterceptor()).excludePathPatterns(\"/sso/**\", \"/public/**\");\n"
+                    "    }\n"
+                    "}\n"
+                    "public class CorpAuthInterceptor implements HandlerInterceptor {\n"
+                    "    public boolean preHandle(HttpServletRequest req, HttpServletResponse resp, Object h) {\n"
+                    "        String uri = req.getRequestURI();\n"
+                    "        if (uri.contains(\"/login\") || uri.endsWith(\".css\")) {\n"
+                    "            return true;\n"
+                    "        }\n"
+                    "        return false;\n"
+                    "    }\n"
+                    "}\n"
+                )
+            with open(os.path.join(td, "AppControllers.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.web.bind.annotation.*;\n"
+                    "import java.util.*;\n"
+                    "@RestController\n"
+                    "public class AppControllers {\n"
+                    "    private CorpDbUtil corpDb;\n"
+                    "    @GetMapping(\"/sso/autoLogin\")\n"
+                    "    public String sso(@RequestParam String username) {\n"
+                    "        StpUtil.login(username);\n"
+                    "        return \"ok\";\n"
+                    "    }\n"
+                    "    @PostMapping(\"/public/export\")\n"
+                    "    public String openExport() { return \"ok\"; }\n"
+                    "    @GetMapping(\"/admin/query\")\n"
+                    "    public Object adminQuery(@RequestParam String name) {\n"
+                    "        // Safe parameterized private wrapper (must NOT fire)\n"
+                    "        corpDb.execSqlQueryToMap(\"SELECT * FROM users WHERE name = ?\", Collections.singletonMap(\"n\", name));\n"
+                    "        // Unsafe concatenated private wrapper (must fire JAVA-SQLI as post_auth)\n"
+                    "        return corpDb.execSqlQueryToMap(\"SELECT * FROM users WHERE name = '\" + name + \"'\", null);\n"
+                    "    }\n"
+                    "}\n"
+                )
+            res = ProjectAnalyzer(languages=["java"]).scan_path(td)
+            rules = {x.rule_id for x in res["findings"]}
+            self.assertIn("JAVA-SSO-BYPASS", rules)
+            self.assertIn("JAVA-SQLI", rules)
+            self.assertIn("JAVA-AUTH", rules)
+            # Only the unsafe concatenated execSqlQueryToMap fires (parameterized one is 0-FP!)
+            sqli_hits = [x for x in res["findings"] if x.rule_id == "JAVA-SQLI"]
+            self.assertEqual(len(sqli_hits), 1)
+            self.assertEqual(sqli_hits[0].entrypoint["exposure"], "post_auth")
+            sso_hits = [x for x in res["findings"] if x.rule_id == "JAVA-SSO-BYPASS"]
+            self.assertEqual(sso_hits[0].entrypoint["exposure"], "pre_auth")
+
+            # Causal chain links Pre-Auth SSO bypass (writes: session_auth) -> Post-Auth SQLi (reads: session_auth)
+            sso_chains = [c for c in res["attack_chains"] if c["category"] == "CHAIN-SSO-TO-POSTAUTH"]
+            self.assertTrue(len(sso_chains) >= 1)
+            self.assertEqual(sso_chains[0]["causal_edge"]["resource"], "session_auth")
+
+            # 3-tier triage queue flags whitelisted pre-auth mutating route without blocking CI
+            nr_cats = {x["category"] for x in res["needs_review"]}
+            self.assertIn("PRE_AUTH_WHITELIST_ENDPOINT", nr_cats)
+
 
 if __name__ == "__main__":
     unittest.main()

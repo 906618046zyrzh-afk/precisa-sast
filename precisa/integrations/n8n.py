@@ -125,6 +125,7 @@ def to_n8n_cli_json(scan_result, active_findings=None, scan_mode="full", diff=No
             "sink": fd["sink"],
             "source_kind": fd["source_kind"],
             "source": fd["source"],
+            "exposure": (fd.get("entrypoint") or {}).get("exposure", "unknown_review"),
             "entrypoint": fd.get("entrypoint"),
             "call_stack": fd.get("call_stack", []),
             "full_stack_chain": fd.get("full_stack_chain"),
@@ -195,6 +196,7 @@ def to_n8n_cli_json(scan_result, active_findings=None, scan_mode="full", diff=No
         "attack_surface": scan_result.get("attack_surface", []),
         "fullstack_topology": scan_result.get("fullstack_topology", {}),
         "attack_chains": scan_result.get("attack_chains", []),
+        "needs_review": scan_result.get("needs_review", []),
     }
     if deep_report is not None:
         out["exploration_graph"] = deep_report.get("exploration_graph", {})
@@ -230,6 +232,7 @@ def build_n8n_event(event_type, scan_result, scan_mode="full", diff=None, ai_rep
         "findings": f_dicts,
         "attack_surface": scan_result.get("attack_surface", []),
         "attack_chains": scan_result.get("attack_chains", []),
+        "needs_review": scan_result.get("needs_review", []),
     }
     if diff is not None:
         payload["baseline_diff"] = {
