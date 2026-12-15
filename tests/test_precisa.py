@@ -6,6 +6,7 @@ import unittest
 from precisa.analyzer import ProjectAnalyzer
 from precisa.cli import main as cli_main
 from precisa.daemon import SecuritySentinel, init_ci
+from precisa.sarif import to_sarif
 from precisa.server import _safe_resolve_under, make_handler
 
 
@@ -183,6 +184,95 @@ class TestPrecisaEngine(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _safe_resolve_under(td, "../../etc/passwd")
         self.assertTrue(callable(make_handler(".")))
+
+    def test_java_cross_file_spring_di_and_zero_fp_proof(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "UserService.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import java.sql.*;\n"
+                    "public class UserService {\n"
+                    "    private Connection conn;\n"
+                    "    public void findByName(String user) throws Exception {\n"
+                    "        Statement st = conn.createStatement();\n"
+                    "        st.executeQuery(\"SELECT * FROM users WHERE name = '\" + user + \"'\");\n"
+                    "    }\n"
+                    "}\n"
+                )
+            with open(os.path.join(td, "UserController.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.web.bind.annotation.*;\n"
+                    "@RestController\n"
+                    "public class UserController {\n"
+                    "    private final UserService userService;\n"
+                    "    @GetMapping(\"/u\")\n"
+                    "    public void bad(@RequestParam String name) throws Exception {\n"
+                    "        userService.findByName(name);\n"
+                    "    }\n"
+                    "    @GetMapping(\"/safe\")\n"
+                    "    public void safe(@RequestParam int id) throws Exception {\n"
+                    "        userService.findByName(String.valueOf(id));\n"
+                    "    }\n"
+                    "}\n"
+                )
+            res = ProjectAnalyzer().scan_path(td)
+            self.assertEqual(res["files_scanned"], 2)
+            self.assertEqual(res["files_by_language"].get("java"), 2)
+            self.assertEqual(len(res["findings"]), 1)
+            f0 = res["findings"][0]
+            self.assertEqual(f0.rule_id, "JAVA-SQLI")
+            self.assertTrue(any("UserController.java" in s.file for s in f0.trace))
+            self.assertTrue(any("UserService.java" in s.file for s in f0.trace))
+            sarif = to_sarif(res["findings"], base_dir=td)
+            self.assertEqual(sarif["runs"][0]["results"][0]["ruleId"], "JAVA-SQLI")
+
+    def test_javascript_typescript_taint_and_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "server.ts"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import axios from 'axios';\n"
+                    "app.get('/bad', async (req, res) => {\n"
+                    "  const { target } = req.query;\n"
+                    "  await axios.get(target);\n"
+                    "});\n"
+                    "app.get('/good', async (req, res) => {\n"
+                    "  const { id } = req.query;\n"
+                    "  await axios.get(`https://api.example.com/items/${id}`);\n"
+                    "});\n"
+                )
+            res = ProjectAnalyzer().scan_path(td)
+            self.assertEqual(res["files_by_language"].get("javascript"), 1)
+            self.assertEqual([x.rule_id for x in res["findings"]], ["JS-SSRF"])
+
+    def test_mixed_language_repo_and_cli_lang_filter(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "a.py"), "w", encoding="utf-8") as f:
+                f.write("import os\nfrom flask import request\ndef f():\n    os.system(request.args['c'])\n")
+            with open(os.path.join(td, "B.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.web.bind.annotation.*;\n"
+                    "@RestController\n"
+                    "public class B {\n"
+                    "    private static final String KEY = \"AKIAZ9Q4M2K8L7X1P3R5\";\n"
+                    "    @GetMapping(\"/x\")\n"
+                    "    public void x(@RequestParam String c) throws Exception {\n"
+                    "        Runtime.getRuntime().exec(c);\n"
+                    "    }\n"
+                    "}\n"
+                )
+            with open(os.path.join(td, "c.js"), "w", encoding="utf-8") as f:
+                f.write("app.post('/e', (req, res) => { eval(req.body.x); });\n")
+
+            all_res = ProjectAnalyzer(audit=True).scan_path(td)
+            rids = {f.rule_id for f in all_res["findings"]}
+            self.assertEqual(rids, {"PY-CMDI", "JAVA-CMDI", "JAVA-SECRET", "JS-CODEI"})
+
+            out_json = os.path.join(td, "java_only.json")
+            rc = cli_main(["scan", td, "--lang", "java", "--format", "json", "--out", out_json])
+            self.assertEqual(rc, 1)
+            with open(out_json, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(data["files_scanned"], 1)
+            self.assertEqual([x["rule_id"] for x in data["findings"]], ["JAVA-CMDI"])
 
 
 if __name__ == "__main__":

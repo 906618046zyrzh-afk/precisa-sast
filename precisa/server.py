@@ -7,8 +7,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from precisa import __version__
 from precisa.analyzer import ProjectAnalyzer
+from precisa.languages import get_supported_languages, normalize_language_name
 from precisa.rules import RULES
 from precisa.sarif import to_sarif
+
+LANG_DEFAULT_EXT = {
+    "python": ".py",
+    "java": ".java",
+    "javascript": ".js",
+    "typescript": ".ts",
+}
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -66,7 +74,7 @@ def make_handler(scan_root):
                     "status": "ok",
                     "name": "Precisa",
                     "version": __version__,
-                    "languages": ["python"],
+                    "languages": get_supported_languages(),
                     "scan_root": scan_root_real,
                     "rules_count": len(RULES),
                 })
@@ -85,9 +93,11 @@ def make_handler(scan_root):
                     if not isinstance(code, str) or not code.strip():
                         self._send_json(400, {"error": "empty code"})
                         return
-                    fname = os.path.basename(str(body.get("filename", "snippet.py"))) or "snippet.py"
-                    if not fname.endswith(".py"):
-                        fname += ".py"
+                    lang_raw = str(body.get("language", "")).strip().lower()
+                    ext = LANG_DEFAULT_EXT.get(lang_raw) or LANG_DEFAULT_EXT.get(normalize_language_name(lang_raw), "")
+                    fname = os.path.basename(str(body.get("filename", ""))) or ("Snippet" + (ext or ".py"))
+                    if not os.path.splitext(fname)[1]:
+                        fname += (ext or ".py")
                     audit = bool(body.get("audit", False))
                     t0 = time.time()
                     with tempfile.TemporaryDirectory() as td:
@@ -100,6 +110,7 @@ def make_handler(scan_root):
                     self._send_json(200, {
                         "elapsed_ms": elapsed_ms,
                         "files_scanned": res["files_scanned"],
+                        "files_by_language": res.get("files_by_language", {}),
                         "parse_errors": len(res["parse_errors"]),
                         "findings": [x.to_dict() for x in res["findings"]],
                         "suppressed": [x.to_dict() for x in res["suppressed"]],
@@ -110,9 +121,10 @@ def make_handler(scan_root):
                 if path == "/api/scan/path":
                     rel = str(body.get("path", "."))
                     audit = bool(body.get("audit", False))
+                    langs = body.get("languages")
                     target = _safe_resolve_under(scan_root_real, rel)
                     t0 = time.time()
-                    pa = ProjectAnalyzer(audit=audit)
+                    pa = ProjectAnalyzer(audit=audit, languages=langs)
                     res = pa.scan_path(target)
                     elapsed_ms = round((time.time() - t0) * 1000.0, 2)
                     base = target if os.path.isdir(target) else os.path.dirname(target)
@@ -120,6 +132,7 @@ def make_handler(scan_root):
                         "target": rel,
                         "elapsed_ms": elapsed_ms,
                         "files_scanned": res["files_scanned"],
+                        "files_by_language": res.get("files_by_language", {}),
                         "parse_errors": len(res["parse_errors"]),
                         "findings": [x.to_dict() for x in res["findings"]],
                         "suppressed": [x.to_dict() for x in res["suppressed"]],
@@ -128,22 +141,32 @@ def make_handler(scan_root):
                     return
 
                 if path == "/api/scan/benchmark":
-                    bench_json = os.path.join(PROJECT_ROOT, "benchmark", "cases.json")
-                    if not os.path.exists(bench_json):
+                    manifests = [
+                        ("python", "cases.json"),
+                        ("java", "java_cases.json"),
+                        ("javascript", "js_cases.json"),
+                    ]
+                    all_cases = []
+                    for lang, mname in manifests:
+                        mpath = os.path.join(PROJECT_ROOT, "benchmark", mname)
+                        if os.path.exists(mpath):
+                            with open(mpath, "r", encoding="utf-8") as f:
+                                for c in json.load(f):
+                                    all_cases.append((lang, c))
+                    if not all_cases:
                         self._send_json(404, {"error": "benchmark corpus not packaged"})
                         return
                     t0 = time.time()
-                    with open(bench_json, "r", encoding="utf-8") as f:
-                        cases = json.load(f)
                     tp = fp_cnt = tn = fn = 0
                     per_rule = {}
-                    for c in cases:
+                    for _lang, c in all_cases:
                         cpath = os.path.join(PROJECT_ROOT, "benchmark", c["file"])
                         r = c["rule"]
+                        is_vuln = bool(c.get("vulnerable", c.get("expected", False)))
                         st = per_rule.setdefault(r, {"tp": 0, "fp": 0, "tn": 0, "fn": 0})
                         res = ProjectAnalyzer(audit=False).scan_path(cpath)
                         matched = {x.rule_id for x in res["findings"]}
-                        if c["vulnerable"]:
+                        if is_vuln:
                             if r in matched:
                                 tp += 1
                                 st["tp"] += 1
@@ -162,7 +185,7 @@ def make_handler(scan_root):
                     f1 = 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0
                     self._send_json(200, {
                         "elapsed_ms": round((time.time() - t0) * 1000.0, 2),
-                        "total_cases": len(cases),
+                        "total_cases": len(all_cases),
                         "tp": tp, "fp": fp_cnt, "tn": tn, "fn": fn,
                         "precision": round(prec * 100, 2),
                         "recall": round(rec * 100, 2),

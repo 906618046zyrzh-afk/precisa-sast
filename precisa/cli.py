@@ -56,9 +56,17 @@ def _fmt_text(result, show_suppressed=False, base_dir=None):
     return "\n".join(lines)
 
 
+def _parse_langs(lang_arg):
+    if not lang_arg:
+        return None
+    parts = [p.strip() for p in str(lang_arg).split(",") if p.strip()]
+    return parts or None
+
+
 def cmd_scan(args):
     custom = load_custom_rules(args.rules) if args.rules else None
-    analyzer = ProjectAnalyzer(audit=args.audit, custom_rules=custom)
+    langs = _parse_langs(getattr(args, "lang", None))
+    analyzer = ProjectAnalyzer(audit=args.audit, custom_rules=custom, languages=langs)
     target = os.path.abspath(args.path)
     base_dir = target if os.path.isdir(target) else os.path.dirname(target)
     res = analyzer.scan_path(target)
@@ -68,6 +76,7 @@ def cmd_scan(args):
     elif args.format == "json":
         payload = {
             "files_scanned": res["files_scanned"],
+            "files_by_language": res.get("files_by_language", {}),
             "findings": [f.to_dict() for f in res["findings"]],
         }
         if args.show_suppressed:
@@ -123,11 +132,16 @@ def cmd_serve(args):
 
 
 def build_parser():
-    ap = argparse.ArgumentParser(prog="precisa", description="Precisa: Proof-driven Python SAST scanner")
+    ap = argparse.ArgumentParser(
+        prog="precisa",
+        description="Precisa: Proof-driven multi-language SAST scanner (Python / Java / JS / TS)",
+    )
     sub = ap.add_subparsers(dest="cmd")
 
     p_scan = sub.add_parser("scan", help="Scan a file or directory for proven security vulnerabilities")
-    p_scan.add_argument("path", help="Target Python file or directory")
+    p_scan.add_argument("path", help="Target source file or directory (.py, .java, .js, .ts, .jsx, .tsx)")
+    p_scan.add_argument("--lang", default=None,
+                        help="Comma-separated languages to scan (e.g. java, python, javascript; default: all)")
     p_scan.add_argument("--format", default="text", choices=["text", "json", "sarif"],
                         help="Output format (default: text)")
     p_scan.add_argument("--show-suppressed", action="store_true",

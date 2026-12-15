@@ -161,16 +161,24 @@
         <div class="tabs">
           <button class="tab active" onclick="switchMode('code', this)">代码沙箱扫描</button>
           <button class="tab" onclick="switchMode('path', this)">挂载目录扫描</button>
-          <button class="tab" onclick="switchMode('bench', this)">64 用例实时基准</button>
+          <button class="tab" onclick="switchMode('bench', this)">124 用例多语言基准</button>
         </div>
         <label class="chk"><input type="checkbox" id="chkAudit"> 开启密钥审计层 (--audit)</label>
       </div>
       <div class="card-body">
         <div id="pane-code">
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap">
+            <label style="font-size:12px;color:var(--muted)">语言引擎：</label>
+            <select id="langSelect" onchange="onLangChange()" style="background:#090E1A;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:13px">
+              <option value="java">Java (Spring / Servlet / JDBC / XXE)</option>
+              <option value="python">Python (Flask / Django / FastAPI)</option>
+              <option value="javascript">JavaScript / TypeScript (Express / Node)</option>
+            </select>
+          </div>
           <textarea id="codeInput" spellcheck="false"></textarea>
           <div class="toolbar">
             <div class="btn-group">
-              <button class="btn" onclick="loadPreset('vuln')">加载：跨函数真漏洞样本</button>
+              <button class="btn" onclick="loadPreset('vuln')">加载：真漏洞样本</button>
               <button class="btn" onclick="loadPreset('safe')">加载：易误报安全样本 (0-FP)</button>
             </div>
             <button class="btn primary" onclick="scanCode()">立即证明扫描</button>
@@ -190,9 +198,9 @@
 
         <div id="pane-bench" style="display:none">
           <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
-            一键对内置 64 个正负对抗用例（32 个真漏洞 + 32 个高迷惑性安全样本）执行在线实时验证，检验准确率与召回率：
+            一键对内置 124 个多语言正负对抗用例（Python 64 + Java 36 + JS/TS 24）执行在线实时验证，检验准确率与召回率：
           </p>
-          <button class="btn primary" onclick="runBenchmark()">运行 64 用例对抗基准</button>
+          <button class="btn primary" onclick="runBenchmark()">运行 124 用例多语言基准</button>
           <div id="benchResult" style="margin-top:14px"></div>
         </div>
       </div>
@@ -219,7 +227,61 @@
 
 <script>
 const PRESETS = {
-  vuln: `import os, sqlite3
+  java: {
+    vuln: `import org.springframework.web.bind.annotation.*;
+import java.sql.*;
+import javax.xml.parsers.*;
+
+@RestController
+public class OrderController {
+    private Connection conn;
+
+    private String buildQuery(String col) {
+        StringBuilder sb = new StringBuilder("SELECT * FROM orders ORDER BY ");
+        sb.append(col);
+        return sb.toString();
+    }
+
+    @GetMapping("/orders")
+    public void list(@RequestParam String sort, @RequestParam String host) throws Exception {
+        Statement stmt = conn.createStatement();
+        stmt.executeQuery(buildQuery(sort));               // 跨函数 SQL 注入 (JAVA-SQLI)
+        Runtime.getRuntime().exec("ping -c 1 " + host);   // 命令注入 (JAVA-CMDI)
+    }
+}
+`,
+    safe: `import org.springframework.web.bind.annotation.*;
+import java.io.*;
+import java.nio.file.*;
+import java.sql.*;
+
+@RestController
+public class SafeOrderController {
+    private Connection conn;
+    private static final String BASE = "/var/data/";
+
+    @GetMapping("/safe")
+    public String safe(@RequestParam int id, @RequestParam String name) throws Exception {
+        // 1) Java 静态安全原语类型 int（Stage 4 证明安全）
+        conn.createStatement().executeQuery("SELECT * FROM orders WHERE id = " + id);
+        // 2) PreparedStatement 参数化绑定（Stage 3 证明安全）
+        PreparedStatement ps = conn.prepareStatement("SELECT * FROM users WHERE name = ?");
+        ps.setString(1, name);
+        ps.executeQuery();
+        // 3) ProcessBuilder 非 Shell 参数列表
+        new ProcessBuilder("ls", "-la", name).start();
+        // 4) Canonical 路径前缀支配守卫（Stage 5 证明安全）
+        File f = new File(BASE, name);
+        if (!f.getCanonicalPath().startsWith(BASE)) {
+            throw new SecurityException("blocked");
+        }
+        return Files.readString(f.toPath());
+    }
+}
+`
+  },
+  python: {
+    vuln: `import os, sqlite3
 from flask import request
 
 def build_query(username):
@@ -233,27 +295,44 @@ def profile_handler(cursor):
     cursor.execute(build_query(user))     # 跨函数 SQL 注入 (CWE-89)
     run_ping(request.args["host"])        # 跨函数命令注入 (CWE-78)
 `,
-  safe: `import os, re, shlex, sqlite3, subprocess, requests
+    safe: `import os, re, shlex, sqlite3, subprocess, requests
 from flask import request, abort
 
 def safe_handler(cursor):
     u = request.args["user"]
-    # 1) 参数化 SQL：用户数据在 params 槽位而非 SQL 语句槽位
     cursor.execute("SELECT * FROM users WHERE name = ?", (u,))
-    # 2) subprocess 参数列表且无 shell=True
     subprocess.run(["ping", "-c", "1", u])
-    # 3) int() 类型强转锁定为安全数值
     uid = int(request.args["id"])
     cursor.execute(f"SELECT * FROM users WHERE id = {uid}")
-    # 4) 常量协议+域名锁定前缀（无 SSRF）
     requests.get("https://api.github.com/users/" + u)
-    # 5) 路径敏感支配守卫：未通过正则提前 abort
     if not re.fullmatch(r"[a-z0-9_]+", u):
         abort(400)
     os.system("id " + u)
     return "ok"
-    eval(request.args["dead"])            # 6) return 之后不可达死代码
+    eval(request.args["dead"])
 `
+  },
+  javascript: {
+    vuln: `const { exec } = require('child_process');
+app.get('/search', (req, res) => {
+  const { q, host } = req.query;
+  db.query(\`SELECT * FROM items WHERE title = '\${q}'\`);
+  exec('ping -c 1 ' + host);
+});
+`,
+    safe: `const { execFile } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+app.get('/safe', (req, res) => {
+  const id = parseInt(req.query.id, 10);
+  db.query('SELECT * FROM items WHERE id = $1', [id]);
+  execFile('ls', ['-la', req.query.dir]);
+  const safe = path.basename(req.query.file);
+  fs.readFileSync(path.join('/var/data', safe));
+  res.json({ ok: true });
+});
+`
+  }
 };
 
 let lastData = null;
@@ -263,7 +342,9 @@ function esc(s) {
   return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 
-function loadPreset(k) { document.getElementById("codeInput").value = PRESETS[k]; }
+function getLang() { return document.getElementById("langSelect").value; }
+function loadPreset(k) { document.getElementById("codeInput").value = PRESETS[getLang()][k]; }
+function onLangChange() { loadPreset("vuln"); }
 
 function switchMode(m, el) {
   ["code","path","bench"].forEach(x => document.getElementById("pane-" + x).style.display = x === m ? "block" : "none");
@@ -330,7 +411,11 @@ function updateStats(d) {
 async function scanCode() {
   const res = await fetch("/api/scan/code", {
     method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({code: document.getElementById("codeInput").value, audit: document.getElementById("chkAudit").checked})
+    body: JSON.stringify({
+      language: getLang(),
+      code: document.getElementById("codeInput").value,
+      audit: document.getElementById("chkAudit").checked
+    })
   });
   const d = await res.json();
   if (!res.ok) return alert(d.error || "扫描失败");
@@ -378,8 +463,9 @@ function downloadExport(fmt) {
   try {
     const r = await fetch("/api/health");
     const h = await r.json();
+    const langs = (h.languages || ["python"]).map(x => x.toUpperCase()).join(" / ");
     document.getElementById("healthPill").innerHTML =
-      `<span class="dot"></span><span>v${esc(h.version)} · Python · ${h.rules_count} 规则就绪</span>`;
+      `<span class="dot"></span><span>v${esc(h.version)} · ${esc(langs)} · ${h.rules_count} 规则就绪</span>`;
     document.getElementById("rootHint").textContent = "Scan Root: " + h.scan_root;
   } catch (e) {
     document.getElementById("healthPill").textContent = "离线";

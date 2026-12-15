@@ -18,8 +18,9 @@ import stat
 import time
 import urllib.request
 
-from precisa.analyzer import ProjectAnalyzer, collect_python_files
+from precisa.analyzer import ProjectAnalyzer
 from precisa.custom_rules import load_custom_rules
+from precisa.languages import collect_source_files
 from precisa.sarif import to_sarif
 
 
@@ -28,14 +29,15 @@ def _fingerprint(f):
 
 
 def _snapshot_mtimes(target_path):
-    files, _ = collect_python_files(target_path)
+    by_lang, _ = collect_source_files(target_path)
     snap = {}
-    for fp in files:
-        try:
-            st = os.stat(fp)
-            snap[fp] = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            pass
+    for files in by_lang.values():
+        for fp in files:
+            try:
+                st = os.stat(fp)
+                snap[fp] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
     return snap
 
 
