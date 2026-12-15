@@ -702,7 +702,7 @@ class _JavaParser(object):
                     if self.pos == b:
                         self.advance()
                 self.match("}")
-            inner.append(ClassDecl(iname, kind, anns, mods, ifields, imethods, iinner, start.line, start.col))
+            inner.append(ClassDecl(iname, kind, anns, mods, ifields, imethods, iinner, line=start.line, col=start.col))
             return
 
         # Optional method type parameters <T>

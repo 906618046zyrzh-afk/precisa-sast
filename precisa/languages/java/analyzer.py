@@ -53,12 +53,13 @@ class JavaFunctionSummary(object):
 class JavaEnv(object):
     """Path-sensitive abstract environment for Java methods."""
 
-    def __init__(self, vars_map=None, var_types=None, request_vars=None, response_vars=None,
+    def __init__(self, vars_map=None, var_types=None, map_keys=None, request_vars=None, response_vars=None,
                  writer_vars=None, xxe_safe_vars=None, yaml_safe_vars=None,
                  default_typing_vars=None, xstream_safe_vars=None, spel_safe_ctx_vars=None,
                  pb_cmds=None, response_plain=False, reachable=True):
         self.vars = dict(vars_map or {})
         self.var_types = dict(var_types or {})
+        self.map_keys = {k: dict(v) for k, v in (map_keys or {}).items()}
         self.request_vars = set(request_vars or ())
         self.response_vars = set(response_vars or ())
         self.writer_vars = set(writer_vars or ())
@@ -73,7 +74,7 @@ class JavaEnv(object):
 
     def clone(self):
         return JavaEnv(
-            self.vars, self.var_types, self.request_vars, self.response_vars,
+            self.vars, self.var_types, self.map_keys, self.request_vars, self.response_vars,
             self.writer_vars, self.xxe_safe_vars, self.yaml_safe_vars,
             self.default_typing_vars, self.xstream_safe_vars, self.spel_safe_ctx_vars,
             self.pb_cmds, self.response_plain, self.reachable,
@@ -115,11 +116,17 @@ class JavaEnv(object):
         merged_vars = {k: join([e1.vars.get(k, EMPTY), e2.vars.get(k, EMPTY)]) for k in keys}
         merged_types = dict(e1.var_types)
         merged_types.update(e2.var_types)
+        mkeys = set(e1.map_keys) | set(e2.map_keys)
+        merged_maps = {}
+        for mk in mkeys:
+            m1, m2 = e1.map_keys.get(mk, {}), e2.map_keys.get(mk, {})
+            merged_maps[mk] = {sk: join([m1.get(sk, EMPTY), m2.get(sk, EMPTY)]) for sk in (set(m1) | set(m2))}
         merged_pb = dict(e1.pb_cmds)
         merged_pb.update(e2.pb_cmds)
         return JavaEnv(
             merged_vars,
             merged_types,
+            merged_maps,
             e1.request_vars | e2.request_vars,
             e1.response_vars | e2.response_vars,
             e1.writer_vars | e2.writer_vars,
@@ -646,6 +653,7 @@ class _JavaMethodInterpreter(object):
     def _copy_env(self, dst, src):
         dst.vars = src.vars
         dst.var_types = src.var_types
+        dst.map_keys = src.map_keys
         dst.request_vars = src.request_vars
         dst.response_vars = src.response_vars
         dst.writer_vars = src.writer_vars
@@ -896,8 +904,11 @@ class _JavaMethodInterpreter(object):
             if dotted == "String.format" and arg_avs:
                 return self._eval_string_format(arg_avs)
 
-            # String.valueOf / Objects.toString
-            if dotted in ("String.valueOf", "Objects.toString", "URI.create", "Paths.get", "Path.of", "Base64.getDecoder().decode"):
+            # String.valueOf / Objects.toString / URLDecoder.decode / Base64 / Paths.get
+            if (dotted in ("String.valueOf", "Objects.toString", "URI.create", "Paths.get", "Path.of",
+                           "URLDecoder.decode", "java.net.URLDecoder.decode",
+                           "Base64.getDecoder().decode", "Arrays.asList", "List.of", "Collections.singletonList")
+                    or dotted.endswith(".URLDecoder.decode") or dotted.endswith(".decodeBase64")):
                 return self._combine_file_args(arg_avs) if dotted in ("Paths.get", "Path.of") else join(arg_avs)
 
             # java.nio.file.Files.* sinks
@@ -954,15 +965,16 @@ class _JavaMethodInterpreter(object):
             if recv_name in env.response_vars and mname in ("getWriter", "getOutputStream"):
                 return AV((), frozenset(["__HTTP_WRITER__"]), None, None)
 
-            # XSS sink: response.getWriter().write/print/println(x) or writer.write(x)
-            if mname in ("write", "print", "println") and arg_avs:
+            # XSS sink: response.getWriter().write/print/println/printf/format/append(x) or writer.write(x)
+            if mname in ("write", "print", "println", "printf", "format", "append") and arg_avs:
                 is_http_writer = (
                     (recv_name in env.writer_vars)
                     or ("__HTTP_WRITER__" in recv_av.frags)
                 )
                 if is_http_writer:
                     pos_err = "HTTP response Content-Type is non-HTML." if env.response_plain else None
-                    self._emit_sink("JAVA-XSS", node, "HttpServletResponse.%s" % mname, arg_avs[0],
+                    target_xss = self._eval_string_format(arg_avs) if mname in ("printf", "format") else join(arg_avs)
+                    self._emit_sink("JAVA-XSS", node, "HttpServletResponse.%s" % mname, target_xss,
                                     reachable=reachable, position_error=pos_err)
                     return EMPTY
 
@@ -972,13 +984,14 @@ class _JavaMethodInterpreter(object):
                     env.xxe_safe_vars.add(recv_name)
                 return EMPTY
 
-            # XXE sink: docBuilder.parse(x), saxParser.parse(x, h), xmlInputFactory.createXMLStreamReader(x), transformer.transform(src, res)
-            if mname in ("parse", "createXMLStreamReader", "createXMLEventReader", "transform", "unmarshal") and arg_avs:
+            # XXE sink: docBuilder.parse(x), saxParser.parse(x, h), xmlReader.parse(x), saxBuilder.build(x), saxReader.read(x), xmlInputFactory.createXMLStreamReader(x), transformer.transform(src, res)
+            if mname in ("parse", "build", "read", "createXMLStreamReader", "createXMLEventReader", "transform", "unmarshal") and arg_avs:
                 is_xml_recv = (
-                    recv_type in ("DocumentBuilder", "SAXParser", "XMLInputFactory", "Transformer", "Unmarshaller", "SAXBuilder", "SAXReader")
-                    or (recv_name and any(k in recv_name.lower() for k in ("xml", "docbuilder", "sax", "parser", "builder", "transformer", "unmarshaller")))
+                    recv_type in ("DocumentBuilder", "SAXParser", "XMLReader", "XMLInputFactory",
+                                  "Transformer", "Unmarshaller", "SAXBuilder", "SAXReader", "Digester")
+                    or (recv_name and any(k in recv_name.lower() for k in ("xml", "docbuilder", "sax", "parser", "builder", "transformer", "unmarshaller", "digester")))
                     or (isinstance(recv_node, jp.CallExpr) and isinstance(recv_node.callee, jp.MemberAccess)
-                        and recv_node.callee.attr in ("newDocumentBuilder", "newSAXParser", "newTransformer"))
+                        and recv_node.callee.attr in ("newDocumentBuilder", "newSAXParser", "newTransformer", "createXMLReader"))
                 )
                 if is_xml_recv:
                     is_safe = self._is_xxe_safe_receiver(recv_node, env)
@@ -1035,8 +1048,11 @@ class _JavaMethodInterpreter(object):
                     or (recv_name and "runtime" in recv_name.lower())
                 )
                 if is_runtime:
-                    cmd_avs = self._extract_cmd_elements(node.args, env)
+                    # 1st arg is command string or String[] cmdarray; 2nd arg (optional) is envp[]
+                    cmd_avs = self._extract_cmd_elements([node.args[0]], env)
                     self._check_cmd_elements(node, "Runtime.exec", cmd_avs, reachable=reachable)
+                    if len(arg_avs) >= 2 and arg_avs[1].tainted:
+                        self._emit_sink("JAVA-CMDI", node, "Runtime.exec (envp)", arg_avs[1], reachable=reachable)
                     return EMPTY
 
             # ProcessBuilder.command(...)
@@ -1048,7 +1064,7 @@ class _JavaMethodInterpreter(object):
                 return recv_av
 
             # SQL sinks: Statement / Connection / JdbcTemplate / EntityManager / Session
-            if mname in ("executeQuery", "executeUpdate", "execute", "addBatch", "prepareStatement",
+            if mname in ("executeQuery", "executeUpdate", "execute", "addBatch", "prepareStatement", "prepareCall",
                          "query", "queryForObject", "queryForList", "queryForMap", "update",
                          "createNativeQuery", "createQuery", "createSQLQuery"):
                 is_sql = (
@@ -1130,6 +1146,18 @@ class _JavaMethodInterpreter(object):
                 cats = JAVA_SANITIZERS[mname]
                 base_av = join(arg_avs) if arg_avs else recv_av
                 return base_av.cleanse(cats, "sanitized by `.%s()`" % mname, "sanitizer")
+
+            # Field-sensitive Map put/get: map.put("keyA", tainted) / map.get("keyA")
+            if mname == "put" and len(arg_avs) >= 2 and recv_name:
+                if arg_avs[0].const is not None:
+                    env.map_keys.setdefault(recv_name, {})[arg_avs[0].const] = arg_avs[1]
+                env.set(recv_name, join([recv_av, arg_avs[1]]).without_const())
+                return EMPTY
+            if mname in ("get", "getOrDefault") and arg_avs and recv_name and recv_name in env.map_keys:
+                if arg_avs[0].const is not None:
+                    if arg_avs[0].const in env.map_keys[recv_name]:
+                        return env.map_keys[recv_name][arg_avs[0].const]
+                    return arg_avs[1] if (mname == "getOrDefault" and len(arg_avs) >= 2) else EMPTY
 
             # StringBuilder / StringBuffer .append(x) mutator!
             if mname == "append" and arg_avs:
