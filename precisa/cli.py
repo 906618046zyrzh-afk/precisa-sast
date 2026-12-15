@@ -8,11 +8,12 @@ from precisa.ai_review import AIReviewer
 from precisa.analyzer import ProjectAnalyzer
 from precisa.custom_rules import load_custom_rules
 from precisa.daemon import SecuritySentinel, init_ci
+from precisa.deep_audit import DeepAuditor
 from precisa.sarif import to_sarif
 from precisa.server import run_server
 
 
-def _fmt_text(result, show_suppressed=False, show_surface=False, ai_report=None, base_dir=None):
+def _fmt_text(result, show_suppressed=False, show_surface=False, ai_report=None, deep_report=None, base_dir=None):
     lines = []
     findings = result["findings"]
     suppressed = result["suppressed"]
@@ -91,6 +92,40 @@ def _fmt_text(result, show_suppressed=False, show_surface=False, ai_report=None,
                     ))
             if ai_report.get("learned_sanitizers"):
                 lines.append("  [LEARNED] %d private sanitizer(s) discovered" % len(ai_report["learned_sanitizers"]))
+
+    if deep_report is not None:
+        lines.append("")
+        if not deep_report.get("enabled"):
+            lines.append("--- Deep Audit Skipped: %s ---" % deep_report.get("error", "not configured"))
+        else:
+            lines.append(
+                "--- Deep Multi-Turn Dual-Agent Audit (model=%s | explorer_steps=%d | reviewer_steps=%d) ---"
+                % (
+                    deep_report.get("model", ""),
+                    deep_report.get("explorer_steps", 0),
+                    deep_report.get("reviewer_steps", 0),
+                )
+            )
+            lines.append(
+                "  Summary: confirmed=%d | refuted=%d | inconclusive=%d | graph_nodes=%d"
+                % (
+                    len(deep_report.get("confirmed", [])),
+                    len(deep_report.get("refuted", [])),
+                    len(deep_report.get("inconclusive", [])),
+                    len(deep_report.get("exploration_graph", {}).get("nodes", [])),
+                )
+            )
+            for c in deep_report.get("confirmed", []):
+                lines.append("  [CONFIRMED | %s | %s] %s @ %s:%s — %s" % (
+                    c.get("adjusted_severity", "").upper(), c.get("cwe", ""),
+                    c.get("title", ""), c.get("file", ""), c.get("line", ""), c.get("review_reason", "")
+                ))
+                if c.get("poc_sketch"):
+                    lines.append("    PoC: %s" % c["poc_sketch"])
+            for r in deep_report.get("refuted", []):
+                lines.append("  [REFUTED] %s @ %s:%s — %s" % (
+                    r.get("title", ""), r.get("file", ""), r.get("line", ""), r.get("review_reason", "")
+                ))
     return "\n".join(lines)
 
 
@@ -109,7 +144,16 @@ def cmd_scan(args):
     base_dir = target if os.path.isdir(target) else os.path.dirname(target)
     res = analyzer.scan_path(target)
     ai_report = None
-    if getattr(args, "ai_review", False):
+    deep_report = None
+    if getattr(args, "deep_audit", False):
+        auditor = DeepAuditor(
+            base_url=getattr(args, "ai_base_url", None),
+            model=getattr(args, "ai_model", None),
+            max_explorer_steps=getattr(args, "deep_steps", 10),
+            cfr_jar=getattr(args, "cfr_jar", None),
+        )
+        deep_report = auditor.run_deep_audit(base_dir, res, learn_rules_path=getattr(args, "learn_rules", None))
+    elif getattr(args, "ai_review", False):
         reviewer = AIReviewer(
             base_url=getattr(args, "ai_base_url", None),
             model=getattr(args, "ai_model", None),
@@ -122,6 +166,7 @@ def cmd_scan(args):
             show_suppressed=args.show_suppressed,
             show_surface=getattr(args, "surface", False),
             ai_report=ai_report,
+            deep_report=deep_report,
             base_dir=base_dir,
         )
     elif args.format == "json":
@@ -136,6 +181,8 @@ def cmd_scan(args):
             payload["attack_surface"] = res.get("attack_surface", [])
         if ai_report is not None:
             payload["ai_review"] = ai_report
+        if deep_report is not None:
+            payload["deep_audit"] = deep_report
         out_str = json.dumps(payload, indent=2, ensure_ascii=False)
     elif args.format == "sarif":
         out_str = json.dumps(to_sarif(res["findings"], base_dir=base_dir), indent=2, ensure_ascii=False)
@@ -204,7 +251,13 @@ def build_parser():
     p_scan.add_argument("--surface", action="store_true",
                         help="Print static HTTP attack surface & endpoint auth annotation inventory")
     p_scan.add_argument("--ai-review", action="store_true",
-                        help="Enable optional LLM adversarial review, IDOR/auth audit & sanitizer learning")
+                        help="Enable single-pass LLM adversarial review, IDOR/auth audit & sanitizer learning")
+    p_scan.add_argument("--deep-audit", action="store_true",
+                        help="Enable heavy multi-turn ReAct Explorer + independent Adversarial Reviewer dual-agent audit")
+    p_scan.add_argument("--deep-steps", type=int, default=10,
+                        help="Max ReAct tool-calling turns for --deep-audit explorer (default: 10)")
+    p_scan.add_argument("--cfr-jar", default=None,
+                        help="Optional path to cfr.jar for on-demand Java dependency JAR decompilation")
     p_scan.add_argument("--ai-model", default=None,
                         help="LLM model for --ai-review (default: PRECISA_AI_MODEL or gpt-4o-mini)")
     p_scan.add_argument("--ai-base-url", default=None,

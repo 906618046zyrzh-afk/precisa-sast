@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from precisa import __version__
 from precisa.ai_review import AIReviewer
 from precisa.analyzer import ProjectAnalyzer
+from precisa.deep_audit import DeepAuditor
 from precisa.languages import get_supported_languages, normalize_language_name
 from precisa.rules import RULES
 from precisa.sarif import to_sarif
@@ -136,13 +137,21 @@ def make_handler(scan_root):
                     pa = ProjectAnalyzer(audit=audit, languages=langs)
                     res = pa.scan_path(target)
                     ai_rep = None
-                    if bool(body.get("ai_review", False)):
+                    deep_rep = None
+                    base = target if os.path.isdir(target) else os.path.dirname(target)
+                    if bool(body.get("deep_audit", False)):
+                        deep_rep = DeepAuditor(
+                            base_url=body.get("ai_base_url"),
+                            model=body.get("ai_model"),
+                            max_explorer_steps=int(body.get("deep_steps", 10)),
+                            cfr_jar=body.get("cfr_jar"),
+                        ).run_deep_audit(base, res)
+                    elif bool(body.get("ai_review", False)):
                         ai_rep = AIReviewer(
                             base_url=body.get("ai_base_url"),
                             model=body.get("ai_model"),
                         ).run_full_review(res)
                     elapsed_ms = round((time.time() - t0) * 1000.0, 2)
-                    base = target if os.path.isdir(target) else os.path.dirname(target)
                     self._send_json(200, {
                         "target": rel,
                         "elapsed_ms": elapsed_ms,
@@ -153,6 +162,7 @@ def make_handler(scan_root):
                         "suppressed": [x.to_dict() for x in res["suppressed"]],
                         "attack_surface": res.get("attack_surface", []),
                         "ai_review": ai_rep,
+                        "deep_audit": deep_rep,
                         "sarif": to_sarif(res["findings"], base_dir=base),
                     })
                     return

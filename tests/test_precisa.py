@@ -2,11 +2,14 @@ import json
 import os
 import tempfile
 import unittest
+import zipfile
 
 from precisa.ai_review import AIReviewer
 from precisa.analyzer import ProjectAnalyzer
 from precisa.cli import main as cli_main
 from precisa.daemon import SecuritySentinel, init_ci
+from precisa.deep_audit import DeepAuditor
+from precisa.deep_tools import DeepToolbox
 from precisa.sarif import to_sarif
 from precisa.server import _safe_resolve_under, make_handler
 
@@ -375,6 +378,111 @@ class TestPrecisaEngine(unittest.TestCase):
             with open(learned_path, "r", encoding="utf-8") as f:
                 saved = json.load(f)
             self.assertEqual(saved["sanitizers"][0]["name"], "CorpSqlGuard.clean")
+
+    def test_deep_audit_multiturn_react_dual_agent_and_jar_toolbox(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "OrderController.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.web.bind.annotation.*;\n"
+                    "@RestController\n"
+                    "@RequestMapping(\"/api\")\n"
+                    "public class OrderController {\n"
+                    "    @GetMapping(\"/orders/{id}\")\n"
+                    "    public String getOrder(@PathVariable String id) {\n"
+                    "        return \"order:\" + id;\n"
+                    "    }\n"
+                    "}\n"
+                )
+            # Create a synthetic dependency JAR to test lazy zip indexing
+            jar_path = os.path.join(td, "corp-auth.jar")
+            with zipfile.ZipFile(jar_path, "w") as zf:
+                zf.writestr("com/corp/AuthHelper.class", b"\xca\xfe\xba\xbe")
+
+            res = ProjectAnalyzer().scan_path(td)
+            tb = DeepToolbox(td, res, m2_dir=os.path.join(td, "no_m2"))
+            # Verify path containment guardrail
+            err = tb.execute("read_file", {"path": "../../etc/passwd"})
+            self.assertIn("error", err)
+            # Verify JAR index finds com.corp.AuthHelper
+            jar_res = tb.decompile_jar_class("AuthHelper")
+            self.assertEqual(jar_res.get("class"), "com.corp.AuthHelper")
+            self.assertEqual(jar_res.get("jar"), "corp-auth.jar")
+
+            # Simulate multi-turn Explorer -> Independent Adversarial Reviewer
+            turn = {"exp": 0, "rev": 0}
+            def mock_transport(payload):
+                sys_p = payload["messages"][0]["content"]
+                if "Precisa Deep Explorer" in sys_p:
+                    turn["exp"] += 1
+                    if turn["exp"] == 1:
+                        return {
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "tc_1",
+                                "type": "function",
+                                "function": {"name": "get_attack_surface", "arguments": "{}"},
+                            }],
+                        }
+                    if turn["exp"] == 2:
+                        return {
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "tc_2",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": "OrderController.java", "start_line": 1, "end_line": 20}),
+                                },
+                            }],
+                        }
+                    return {
+                        "content": json.dumps({
+                            "candidates": [{
+                                "id": "E1",
+                                "title": "IDOR on GET /api/orders/{id}",
+                                "cwe": "CWE-639",
+                                "severity": "high",
+                                "file": "OrderController.java",
+                                "line": 5,
+                                "endpoint": "GET /api/orders/{id}",
+                                "summary": "Missing ownership check and @PreAuthorize on order lookup.",
+                                "evidence_chain": ["OrderController.java:5 no auth or owner check"],
+                            }]
+                        })
+                    }
+                # Independent Reviewer turns
+                turn["rev"] += 1
+                if turn["rev"] == 1:
+                    return {
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "tc_r1",
+                            "type": "function",
+                            "function": {
+                                "name": "search_code",
+                                "arguments": json.dumps({"query": "PreAuthorize|SecurityFilterChain"}),
+                            },
+                        }],
+                    }
+                return {
+                    "content": json.dumps({
+                        "verdict": "confirmed",
+                        "adjusted_severity": "high",
+                        "reason": "Verified no SecurityConfig or @PreAuthorize protects /api/orders/{id}.",
+                        "poc_sketch": "curl http://target/api/orders/1002",
+                        "learned_sanitizer": None,
+                    })
+                }
+
+            auditor = DeepAuditor(model="mock-deep", transport=mock_transport)
+            deep = auditor.run_deep_audit(td, res)
+            self.assertTrue(deep["enabled"])
+            self.assertEqual(deep["explorer_steps"], 3)
+            self.assertEqual(deep["reviewer_steps"], 2)
+            self.assertEqual(len(deep["confirmed"]), 1)
+            self.assertEqual(deep["confirmed"][0]["cwe"], "CWE-639")
+            node_kinds = {n["kind"] for n in deep["exploration_graph"]["nodes"]}
+            self.assertEqual(node_kinds, {"goal", "tool_call", "candidate", "verdict"})
 
 
 if __name__ == "__main__":
