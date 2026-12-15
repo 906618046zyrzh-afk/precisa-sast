@@ -2,143 +2,145 @@
   <img src="precisa/web/logo.svg" width="96" alt="Precisa 精盾 SAST Logo" />
 </p>
 
-# Precisa（精盾 SAST）—— 基于五阶段证明流水线的近零误报 Python 静态安全扫描引擎
+# Precisa（精盾 SAST）—— 近零误报多语言静态安全分析与三档深度审计引擎
 
-> **零外部依赖（纯 Python 3.9+ 标准库 `ast`） · 跨模块不动点函数摘要 · 路径敏感支配守卫（Barrier Guards） · 五阶段零误报证明流水线 · 内置 Web 控制台 & SARIF 2.1.0 · Docker 生产一键部署**
-
----
-
-## 1. 核心设计理念与开源项目融合创新
-
-传统正则或浅层 AST 静态扫描工具（如早期 Bandit 规则）之痛在于**高误报率**——看见 `cursor.execute(...)`、`subprocess.run(...)` 或 `requests.get(...)` 就报警，忽略了参数化绑定、`shell=False`、前置 `int()` 强转、白名单提前 `return` 等安全约束，导致安全工程师陷入告警疲劳。
-
-**Precisa** 吸收并融合了多个顶尖开源 SAST 引擎的核心思想，构建出一套**“无完整可利用证明不报警”**的架构：
-
-| 借鉴的开源项目 | 吸收的核心思想与工程落点 |
-|---|---|
-| **CodeQL** | `Source → Sink` 完整路径证据查询（Path Witness）与**路径敏感支配性校验守卫（Dominating Barrier Guards）**：识别 `if x not in ALLOW: return`、`if not x.isalnum(): abort(400)`、`re.fullmatch`、`realpath.startswith(BASE)` 等提前退出分支，在后续可达分支上自动净化污点 |
-| **Pysa (Meta Pyre)** | **全项目不动点函数污点摘要（Fixpoint Function Summaries）**：同时汇总返回值污点（含**元组元素级解包精度** `ret_elts`）与参数化汇点摘要（`ParamSink`），无需内联即可跨多层函数与跨文件模块追踪污点 |
-| **Semgrep** | 声明式 `sources / sinks / sanitizers` 规则表 + 常量前缀折叠（如识别 `https://api.github.com/users/` + `u` 的 Host 已被常量锁定，不会触发 SSRF 误报），并支持通过 `--rules custom.json` 零代码扩展自定义规则 |
-| **Bandit** | Python 标准库与主流框架危险调用语义知识库（`subprocess` `shell=True`、`yaml.load` `SafeLoader`、SQL 接收者与 CWE 分类映射） |
-| **PyT / Joern** | 结合 AST、控制流可达性与抽象值属性（`AV(flows, frags, prefix, const)`）的轻量代码属性分析 |
+> **零第三方依赖（纯 Python 3.9+ 标准库） · Python / Java / JavaScript / TypeScript 多语言支持 · 五阶段零误报证明流水线 · 商业级全链路调用栈与上下文复原 · 三档按需扫描（0 成本 CI 门禁 / AI 复核 / 多轮双 Agent 深度审计） · GitLab / Jenkins / n8n / Jira Cloud 一站式企业适配**
 
 ---
 
-## 2. 架构图与五阶段“零误报证明流水线”
+## 1. 核心设计理念：轻可毫秒卡 CI，重可多轮深挖业务越权
+
+**Precisa** 融合了 **CodeQL**（路径证据 + 支配守卫）、**Pysa**（跨文件不动点函数摘要）、**Semgrep**（声明式规则 + 常量前缀锁定）、**Bandit**（危险语义知识库）与 **CodeScan-Artex**（资产攻击面测绘 + 多轮工具探索 + 独立黑盒对抗复核）的核心架构思想，采用清晰的三档分层：
+
+| 运行档位 | 命令开关 | Token 成本 | 核心定位与能力 |
+|---|---|---:|---|
+| **轻量档（默认）** | `precisa scan .` | **0** | 毫秒～秒级确定性跨文件污点分析 + 五阶段零误报证明 + 全链路调用栈与上下文 + 增量基线差分（`--baseline`），专打 **MR/PR CI 硬门禁** |
+| **中度档** | `--ai-review` | 低 | 单轮结构化对抗复核（`confirmed`/`refuted`/`inconclusive`）+ 未授权接口审查 + **本地指纹缓存（`--ai-cache`）** + **私有净化器自沉淀（`--learn-rules`）** |
+| **重量档** | `--deep-audit` | 按预算可控 | **多轮 ReAct 自主翻代码 Explorer Agent + 独立黑盒对抗 Reviewer Agent** + 只读工具箱 + **Java JAR 按需反编译（CFR/`javap`）** + 完整 **Exploration Graph**，专挖 IDOR 越权、认证绕过与复杂跨模块业务链 |
+
+---
+
+## 2. 多语言引擎与覆盖规则矩阵
+
+通过 `precisa/languages/` 可插拔多语言架构，所有语言共享同一套抽象值模型 `AV(flows, frags, prefix, const)`、五阶段零误报证明流水线与全链路证据复原引擎：
+
+| 语言 | 支持后缀 | 规则数 | 核心覆盖框架与企业级能力 |
+|---|---|---:|---|
+| **Java** | `.java`（+ MyBatis `.xml`） | 10 类 | Spring MVC/Boot、Servlet、JAX-RS、JDBC、`JdbcTemplate`、JPA、**MyBatis XML & `@Select/@Update`（精准区分 `${}` 注入与 `#{}` 参数化）**、**DTO/POJO/Lombok getter-setter（含安全原语类型排除）**、**`Interface → Impl` 多态解析**、XXE 加固检测、SpEL `SimpleEvaluationContext`、SnakeYAML `SafeConstructor`、Jackson DefaultTyping、**静态 HTTP 攻击面与鉴权层级测绘（`--surface`）**、JAR 按需反编译 |
+| **Python** | `.py` | 9 类 | Flask、Django、FastAPI、SQLAlchemy、Jinja2、YAML、Pickle、`subprocess` 等，含跨模块不动点摘要与元组元素级解包精度 |
+| **JavaScript / TypeScript** | `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs` | 9 类 | Express、Koa、Fastify、Node.js `child_process` / `fs` / `axios` / `fetch` / `ejs` / `pug` / DOM `innerHTML`、模板字符串与解构、TS 安全原语类型标注 |
+
+### 覆盖漏洞类型（共 28 条内置规则）
+- **注入与执行**：SQL 注入（`*-SQLI` / CWE-89）、OS 命令注入（`*-CMDI` / CWE-78）、代码/表达式注入（`*-CODEI` / CWE-94, CWE-95）、服务端模板注入（`*-SSTI` / CWE-1336）
+- **反序列化与 XML**：不安全反序列化（`*-DESER` / CWE-502）、XML 外部实体注入（`JAVA-XXE` / CWE-611）
+- **文件与网络**：路径穿越（`*-PATH` / CWE-22）、服务端请求伪造（`*-SSRF` / CWE-918）、跨站脚本（`*-XSS` / CWE-79）
+- **审计层与深挖层**：硬编码密钥（`*-SECRET` / CWE-798，`--audit` 可选开启）；缺失认证（CWE-306）与水平/垂直越权 IDOR（CWE-639，通过 `--surface` + `--ai-review` / `--deep-audit` 审计）
+
+---
+
+## 3. 五阶段“零误报证明流水线”与全链路复原
 
 ```mermaid
 flowchart TD
-    SRC["Python 源码树 (ast)"] --> IDX["模块索引与 Import 符号解析"]
-    IDX --> SUM["全项目函数摘要不动点迭代\n(返回值摘要 + 元组元素敏感摘要 + 参数汇点摘要)"]
-    SUM --> DATA["过程内路径敏感抽象解释\n(字典键敏感 / 字符串前缀追踪 / 支配守卫净化)"]
-    DATA --> P1{"Stage 1: 可达性证明\n非 if False / 非 return·abort 之后"}
-    P1 -- 不可达 --> SUP["归入 Suppressed\n(--show-suppressed 可查原因)"]
-    P1 -- 可达 --> P2{"Stage 2: 源到汇证据链证明\n具体远程/本地不可信源 & 匹配威胁模型"}
-    P2 -- 仅符号参数或越界 --> SUP
-    P2 -- 存在完整证据链 --> P3{"Stage 3: 危险参数槽位与配置证明\nSQL语句槽而非params / shell=True / 非SafeLoader / HTML响应"}
-    P3 -- 安全槽位或配置 --> SUP
-    P3 -- 命中危险执行槽 --> P4{"Stage 4: 类型约束证明\n未被 int/float/bool/UUID 或 %d/:d 锁定为安全标量"}
-    P4 -- 安全标量类型 --> SUP
-    P4 -- 可注入类型 --> P5{"Stage 5: 净化器与支配守卫证明\n路径上无 shlex.quote / html.escape / basename / 白名单 / fullmatch"}
-    P5 -- 已被净化或守卫拦截 --> SUP
-    P5 -- 五阶段全部证成 --> OUT["输出高置信度漏洞 + 逐跳 File:Line 证据链\n(Text / JSON / SARIF 2.1.0)"]
+    SRC["多语言源码树 (.py / .java / .xml / .js / .ts)"] --> IDX["AST 解析 + 跨文件不动点摘要 + HTTP 攻击面测绘"]
+    IDX --> P1{"Stage 1: 可达性证明\n非 if False / 非 return·throw 之后"}
+    P1 -- 不可达 --> SUP["归入 Suppressed (--show-suppressed 可查原因)"]
+    P1 -- 可达 --> P2{"Stage 2: 源到汇证据链证明\n具体不可信源 & 匹配威胁模型"}
+    P2 -- 越界 --> SUP
+    P2 -- 连通 --> P3{"Stage 3: 危险槽位与安全配置证明\n非 PreparedStatement / 非 #{bind} / 非 SafeConstructor / 非 XXE 加固"}
+    P3 -- 安全配置 --> SUP
+    P3 -- 危险配置 --> P4{"Stage 4: 类型约束证明\n非 int/Long/UUID/BigDecimal/number 等安全原语"}
+    P4 -- 安全原语 --> SUP
+    P4 -- 可注入类型 --> P5{"Stage 5: 净化器与支配守卫证明\n无转义净化 / 无白名单·正则·Canonical 路径守卫"}
+    P5 -- 已净化 --> SUP
+    P5 -- 全部证成 --> EV["商业级全链路复原\n指纹 + HTTP 入口/鉴权 + 逐帧调用栈(含类/方法签名 & ±4行高亮上下文)"]
+    EV --> OUT["Text / JSON / n8n / SARIF 2.1.0 / GitLab SAST v15 / JUnit XML / Jira Cloud"]
 ```
 
-硬编码凭证（AWS `AKIA...`、GitHub Token、私钥块及高信息熵密钥变量）这类无数据流路径的纯模式检查，被严格隔离在可选的 **`--audit` 审计层**（默认关闭），绝不污染主扫描的零误报承诺。
+---
+
+## 4. 基准测试与真实代码库实测
+
+### 4.1 130 用例多语言正负对抗基准（`python3 benchmark/run.py`）
+
+- **总体表现**：`TP = 65` | `FP = 0` | `TN = 65` | `FN = 0`
+- **Precision**：**`100.00%`（0 误报）** · **Recall**：**`100.00%`** · **F1 Score**：**`100.00%`**
+
+| 语言 | 用例数 | TP | FP | TN | FN | Precision | Recall |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Python** | 64 | 32 | 0 | 32 | 0 | **100%** | **100%** |
+| **Java**（含 MyBatis / DTO / Interface→Impl / XXE） | 42 | 21 | 0 | 21 | 0 | **100%** | **100%** |
+| **JavaScript / TypeScript** | 24 | 12 | 0 | 12 | 0 | **100%** | **100%** |
+| **合计** | **130** | **65** | **0** | **65** | **0** | **100%** | **100%** |
+
+### 4.2 真实代码库零误报验证与单元测试
+- **Python 3.9 标准库核心模块（498 文件，5.0 s）**：**0 误报**，并跨 3 层函数自动复现真实历史漏洞 **CVE-2015-20107**（`mailcap.py:275`）。
+- **Precisa 自身全量源码（35 文件）**：**0 误报**。
+- **单元测试（`python3 -m unittest discover -s tests -v`）**：**15/15 全部通过**（覆盖多语言污点、MyBatis XML、Spring 攻击面、全链路复原、增量基线、GitLab/Jenkins/Jira Cloud/n8n 离线集成、AI 缓存与多轮双 Agent 闭环）。
 
 ---
 
-## 3. 覆盖漏洞规则矩阵
+## 5. 企业级生态集成（本地 GitLab / Jenkins / n8n + SaaS Jira Cloud）
 
-| 规则 ID | 漏洞类型 | CWE | 严重度 | 典型危险汇点 (Sinks) | 识别的净化器 / 安全守卫 |
-|---|---|---|---|---|---|
-| `PY-SQLI` | SQL 注入 | CWE-89 | High | `cursor.execute` / `executemany` / `raw` / `sqlalchemy.text` | 参数化查询 `(sql, params)`、`int()`、白名单 `in`、`re.fullmatch` |
-| `PY-CMDI` | 命令注入 | CWE-78 | High | `os.system` / `os.popen` / `subprocess.*(..., shell=True)` / `["sh", "-c", ...]` | 参数列表且 `shell=False`、`shlex.quote`、`.isalnum()` / `.isdigit()` |
-| `PY-CODEI` | 代码注入 | CWE-95 | Critical | `eval` / `exec` | `ast.literal_eval`、常量表达式、白名单守卫 |
-| `PY-DESER` | 不安全反序列化 | CWE-502 | High | `pickle.loads` / `dill.loads` / `marshal.loads` / `yaml.load` (无 SafeLoader) | `json.loads`、`yaml.safe_load`、`yaml.load(..., Loader=SafeLoader)` |
-| `PY-PATH` | 路径穿越 | CWE-22 | Medium | `open` / `os.remove` / `shutil.rmtree` / `flask.send_file` / `Path.read_text` | `os.path.basename`、`Path.name`、`secure_filename`、`safe_join`、`realpath.startswith(BASE)`、`os.path.commonpath` |
-| `PY-SSRF` | 服务端请求伪造 | CWE-918 | Medium | `requests.*` / `httpx.*` / `urllib.request.urlopen` | 常量协议+域名锁定前缀 (`https://api.x.com/...`)、域名/URL 白名单 |
-| `PY-SSTI` | 服务端模板注入 | CWE-1336 | High | `flask.render_template_string` / `jinja2.Template` / `env.from_string` | `render_template` 文件模板、常量模板+上下文传参、`html.escape` |
-| `PY-XSS` | 跨站脚本 (XSS) | CWE-79 | Medium | `flask.Markup` / `django.mark_safe` / `HttpResponse` (HTML) | `html.escape` / `markupsafe.escape`、非 HTML `content_type="text/plain"`、`int()` |
-| `PY-SECRET` | 硬编码密钥 (`--audit`) | CWE-798 | Audit | AWS/GitHub/Slack/Stripe 密钥格式与高熵敏感变量字面量 | 环境变量读取、测试占位符过滤 |
-
----
-
-## 4. 基准测试与真实大型代码库验证结果
-
-### 4.1 64 用例正负对抗基准集（`python3 benchmark/run.py`）
-
-包含 32 个真实漏洞（含跨函数辅助拼接、跨函数 Sink 封装、`f-string` / `%` / `.format` / 容器传播）与 32 个专门构造来诱导传统工具误报的“貌似危险实则安全”用例：
-
-- **总体表现**：`TP = 32` | `FP = 0` | `TN = 32` | `FN = 0`
-- **Precision（准确率）**：**`100.00%`（0 误报）**
-- **Recall（召回率）**：**`100.00%`**
-- **F1 Score**：**`100.00%`**
-
-| 规则 | TP (真漏洞检出) | FP (误报) | TN (安全样本放行) | FN (漏报) | Precision | Recall |
-|---|---:|---:|---:|---:|---:|---:|
-| `PY-CMDI` | 4 | 0 | 4 | 0 | 100% | 100% |
-| `PY-CODEI` | 4 | 0 | 4 | 0 | 100% | 100% |
-| `PY-DESER` | 4 | 0 | 4 | 0 | 100% | 100% |
-| `PY-PATH` | 4 | 0 | 4 | 0 | 100% | 100% |
-| `PY-SQLI` | 4 | 0 | 4 | 0 | 100% | 100% |
-| `PY-SSRF` | 4 | 0 | 4 | 0 | 100% | 100% |
-| `PY-SSTI` | 4 | 0 | 4 | 0 | 100% | 100% |
-| `PY-XSS` | 4 | 0 | 4 | 0 | 100% | 100% |
-
-### 4.2 真实代码库零误报实测（共 537 个真实 Python 文件）
-
-| 被测真实代码库 | 文件数 | 耗时 | 误报数 (FP) | 真实漏洞检出 (TP) |
-|---|---:|---:|---:|---|
-| `precisa` 自身源码 | 10 | < 0.1 s | **0** | 0 |
-| `quantbot` 量化系统源码 | 29 | < 0.2 s | **0** | 0 |
-| **Python 3.9 标准库核心模块** (`urllib`/`http`/`sqlite3`/`xml`/`email` 等) | **498** | **5.0 s** | **0** | **1 个真实历史 CVE**：自动检出 `mailcap.py:275` 跨 3 层函数（`test -> findmatch -> subst -> os.system`）命令注入漏洞（即著名的 **CVE-2015-20107**，`mailcap.subst` 对 `%s` 文件名未做 `_find_unsafe` 过滤直接拼入 `os.system`） |
-
----
-
-## 5. 快速上手与命令行用法
+### 5.1 n8n Execute Command CLI 直扫 GitLab 仓库并推 Jira Cloud（推荐）
+无需编写额外拉代码脚本，在 n8n 的 **Execute Command** 节点直接调用 `precisa`：
+- `--git-url` / `--git-ref` / `--git-cache-dir`：原生拉取或增量更新本地 GitLab 仓库；
+- `--format n8n`：输出扁平 JSON，每条漏洞预渲染好 `jira_summary`、`jira_priority`、`jira_labels`、`jira_dedup_jql`、`jira_description`（含完整调用栈与高亮源码上下文），直接拖拽映射至 n8n Jira Cloud 节点；
+- `--exit-zero`：扫出漏洞依然返回退出码 `0`，确保 n8n 工作流平稳流转。
+- 开箱即用工作流模板见：[docs/n8n-precisa-workflow.json](docs/n8n-precisa-workflow.json)。
 
 ```bash
-cd /Users/raymond/.gemini/antigravity/scratch/precisa
+# 增量 MR 扫描（只输出新增漏洞）
+GITLAB_TOKEN="$GITLAB_TOKEN" python3 -m precisa scan \
+  --git-url "http://gitlab.local/fin/core-service.git" \
+  --git-ref "feature/pay-v2" \
+  --git-cache-dir /tmp/precisa-repos \
+  --baseline /tmp/precisa-baselines/core-service.json \
+  --format n8n --exit-zero
 
-# 1. 扫描目录或单文件（发现高置信度漏洞时退出码为 1，无漏洞为 0）
-python3 -m precisa scan benchmark/cases/tp_01_sqli_fstring.py
+# 定时全量深度扫描（更新基线 + AI 复核 + 指纹缓存省 Token）
+GITLAB_TOKEN="$GITLAB_TOKEN" PRECISA_AI_API_KEY="$AI_KEY" python3 -m precisa scan \
+  --git-url "http://gitlab.local/fin/core-service.git" \
+  --git-ref main \
+  --git-cache-dir /tmp/precisa-repos \
+  --save-baseline /tmp/precisa-baselines/core-service.json \
+  --surface --ai-review --ai-cache /tmp/precisa-ai-cache.json \
+  --format n8n --exit-zero
+```
 
-# 2. 查看被五阶段证明流水线拦截抑制的安全候选及其拦截阶段原因
-python3 -m precisa scan benchmark/cases/ --show-suppressed
+### 5.2 本地 GitLab / Jenkins 一键接入与 Jira Cloud 直连
 
-# 3. 输出标准 SARIF 2.1.0 报告（含完整 codeFlows 跨函数证据链，可直接接入 GitHub Code Scanning / VS Code SARIF Viewer）
-python3 -m precisa scan /path/to/project --format sarif --out report.sarif
+```bash
+# 1. 一键在仓库生成本地 .gitlab-ci.yml 与 Jenkinsfile（含增量 MR 门禁 + 夜间全量 Cron）
+python3 -m precisa init-ci /path/to/repo --gitlab --jenkins --no-github
 
-# 4. 输出 JSON 格式并开启审计层硬编码密钥检测
-python3 -m precisa scan /path/to/project --format json --audit
+# 2. 输出 GitLab SAST v15 报告 / Jenkins JUnit XML / SARIF 2.1.0
+python3 -m precisa scan /path/to/repo --format gitlab --out gl-sast-report.json
+python3 -m precisa scan /path/to/repo --format junit --out precisa-junit.xml
+python3 -m precisa scan /path/to/repo --format sarif --out precisa.sarif
 
-# 5. 加载自定义声明式规则 JSON
-python3 -m precisa scan /path/to/project --rules my_rules.json
+# 3. 命令行直接查看全链路调用栈 + HTTP 攻击面 + 零误报拦截详情
+python3 -m precisa scan /path/to/repo --lang java --full-chain --surface --show-suppressed
 
-# 6. 启动 Web 控制台与 REST API（浏览器访问 http://localhost:8080）
-python3 -m precisa serve --host 0.0.0.0 --port 8080 --root /path/to/your_project
+# 4. 重量档：多轮 ReAct 双 Agent 深度审计 + JAR 按需反编译 + 私有规则沉淀
+PRECISA_AI_API_KEY="$AI_KEY" python3 -m precisa scan /path/to/java-repo \
+  --lang java --surface --deep-audit --deep-steps 12 \
+  --cfr-jar /path/to/cfr.jar --learn-rules corp_rules.json \
+  --format json --out deep_report.json
 
-# 7. Docker 生产一键部署（Web 控制台 + 可选 watch 哨兵）
-TARGET_REPO_PATH=/path/to/your_project docker compose up -d
-# 或一次性 CLI 镜像扫描任意目录：
-docker run --rm -v /path/to/your_project:/workspace:ro precisa-sast:latest scan /workspace --format sarif
-
-# 8. 运行基准评估与单元测试
-python3 benchmark/run.py
-python3 -m unittest discover -v
+# 5. 启动生产 Web 控制台 & 异步任务 API（支持 POST /api/jobs 供 n8n 异步编排）
+python3 -m precisa serve --host 0.0.0.0 --port 8080 --root /path/to/repos
 ```
 
 ---
 
-## 6. 诚实的理论边界与已知局限性 (Limitations)
+## 6. 诚实的理论边界 (Limitations)
 
-1. **Rice 定理与不可判定性**：根据可计算性理论中的 **Rice 定理（Rice's Theorem）**，任何非平凡的程序语义属性对于图灵完备语言在理论上都是不可判定的——因此没有任何静态分析器能在任意程序上同时做到 **100% 零误报且 100% 零漏报**。Precisa 的工程取舍是**优先保证极高准确率（Soundness of Vulnerability Proof / 零误报倾向）**：只有证成完整可达污点证据链才报警。
-2. **高度动态特性**：通过 `getattr` / `importlib` 动态反射调用、运行时猴子补丁（Monkey-Patching）、C 扩展内部回调或复杂自定义验证函数（未显式使用类型转换/正则/白名单/标准净化器）传递的数据流，当前静态分析无法完全穿透。
-3. **语言范围**：当前版本专注于 Python（基于标准库 `ast`），后续可按相同的抽象值（`AV`）+ 五阶段证明流水线架构接入 Tree-sitter 以扩展 JavaScript/TypeScript 与 Go。
+1. **Rice 定理与静态分析边界**：任何图灵完备语言的非平凡语义属性在理论上均不可判定，不存在同时 100% 零误报且 100% 零漏报的纯静态分析器。Precisa 轻量档优先保证**近零误报**，复杂业务逻辑与越权问题建议在发版前或夜间全量开启 `--ai-review` 或 `--deep-audit`。
+2. **源码级解析与企业私有框架**：当前解析器零依赖免编译，暂未内置全字节码级指针/别名分析；企业自定义安全封装可通过 `--rules` 或 `--learn-rules` 沉淀到本地 JSON 规则库永久零成本复用。
 
 ---
 
 ## 7. English Summary
 
-**Precisa** is a dependency-free, proof-driven Python SAST scanner inspired by CodeQL, Pysa, Semgrep, and Bandit. Instead of flagging syntactic sink patterns, Precisa runs fixpoint inter-procedural function summaries (including tuple-element-sensitive return unpacking and parameterized sink summaries) and requires every candidate finding to pass a **5-stage Zero-FP Proof Pipeline** (Reachability, Concrete Source Witness, Sink Slot & Configuration, Primitive Type Constraint, and Path-Sensitive Sanitizers / Dominating Barrier Guards). On our 64-case adversarial benchmark it achieves **100% precision (0 FP) and 100% recall**, and across **498 Python 3.9 standard library modules** it produces **0 false positives** while automatically rediscovering **CVE-2015-20107** in `mailcap.py`.
+**Precisa** is a zero-dependency, multi-language (**Python / Java / JavaScript / TypeScript**) proof-driven SAST engine featuring a **5-stage Zero-FP Proof Pipeline**, commercial-grade **full-chain call stack & code context reconstruction**, incremental baseline diffing, and three execution tiers: deterministic CI gating (0 LLM), single-pass `--ai-review` with fingerprint caching & rule learning, and heavy `--deep-audit` multi-turn ReAct dual-agent auditing with on-demand Java JAR decompilation. It ships with native adapters for **GitLab (SAST v15 + MR comments + CI)**, **Jenkins (JUnit XML + Jenkinsfile)**, **n8n (CLI `--git-url`/`--format n8n`/`--exit-zero` + async `/api/jobs` + ready workflow)**, and **Jira Cloud (REST API v3 ADF + JQL deduplication)**, achieving **100% precision (0 FP) and 100% recall** across its 130-case multi-language benchmark.
