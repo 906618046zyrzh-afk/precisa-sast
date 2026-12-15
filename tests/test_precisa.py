@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 
+from precisa.ai_review import AIReviewer
 from precisa.analyzer import ProjectAnalyzer
 from precisa.cli import main as cli_main
 from precisa.daemon import SecuritySentinel, init_ci
@@ -273,6 +274,107 @@ class TestPrecisaEngine(unittest.TestCase):
                 data = json.load(f)
             self.assertEqual(data["files_scanned"], 1)
             self.assertEqual([x["rule_id"] for x in data["findings"]], ["JAVA-CMDI"])
+
+    def test_java_mybatis_xml_and_attack_surface(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "UserMapper.xml"), "w", encoding="utf-8") as f:
+                f.write(
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<mapper namespace="com.demo.mapper.UserMapper">\n'
+                    '  <select id="listSorted">SELECT * FROM users ORDER BY ${sort}</select>\n'
+                    '  <select id="findSafe">SELECT * FROM users WHERE name = #{name}</select>\n'
+                    '</mapper>\n'
+                )
+            with open(os.path.join(td, "UserMapper.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "package com.demo.mapper;\n"
+                    "public interface UserMapper {\n"
+                    "    Object listSorted(String sort);\n"
+                    "    Object findSafe(String name);\n"
+                    "}\n"
+                )
+            with open(os.path.join(td, "AdminController.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.web.bind.annotation.*;\n"
+                    "import org.springframework.security.access.prepost.PreAuthorize;\n"
+                    "@RestController\n"
+                    "@RequestMapping(\"/api/v1\")\n"
+                    "public class AdminController {\n"
+                    "    private final UserMapper userMapper;\n"
+                    "    @GetMapping(\"/users\")\n"
+                    "    public Object list(@RequestParam String sort) {\n"
+                    "        return userMapper.listSorted(sort);\n"
+                    "    }\n"
+                    "    @PreAuthorize(\"hasRole('ADMIN')\")\n"
+                    "    @GetMapping(\"/safe\")\n"
+                    "    public Object safe(@RequestParam String name) {\n"
+                    "        return userMapper.findSafe(name);\n"
+                    "    }\n"
+                    "}\n"
+                )
+            res = ProjectAnalyzer().scan_path(td)
+            self.assertEqual([x.rule_id for x in res["findings"]], ["JAVA-SQLI"])
+            self.assertTrue(any("UserMapper.xml" in s.file for s in res["findings"][0].trace))
+            # Verify static HTTP attack surface & auth hierarchy
+            surface = {ep["path"]: ep for ep in res["attack_surface"]}
+            self.assertIn("/api/v1/users", surface)
+            self.assertIn("/api/v1/safe", surface)
+            self.assertEqual(surface["/api/v1/users"]["auth_level"], "unannotated_review")
+            self.assertEqual(surface["/api/v1/safe"]["auth_level"], "annotated_protected")
+
+    def test_ai_reviewer_adversarial_and_rule_learning(self):
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "OrderCtrl.java")
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.web.bind.annotation.*;\n"
+                    "import java.sql.*;\n"
+                    "@RestController\n"
+                    "public class OrderCtrl {\n"
+                    "    private Connection conn;\n"
+                    "    @DeleteMapping(\"/orders/{id}\")\n"
+                    "    public void del(@PathVariable String id) throws Exception {\n"
+                    "        conn.createStatement().executeUpdate(\"DELETE FROM orders WHERE id = '\" + id + \"'\");\n"
+                    "    }\n"
+                    "}\n"
+                )
+            res = ProjectAnalyzer().scan_path(fp)
+            self.assertEqual(len(res["findings"]), 1)
+
+            calls = []
+            def mock_transport(payload):
+                calls.append(payload)
+                sys_p = payload["messages"][0]["content"]
+                if "adversarial application security reviewer" in sys_p:
+                    return {
+                        "verdict": "confirmed",
+                        "adjusted_severity": "critical",
+                        "reason": "Direct SQLi in unauthenticated DELETE endpoint.",
+                        "poc_sketch": "DELETE /orders/1' OR '1'='1",
+                        "learned_sanitizer": {"name": "CorpSqlGuard.clean", "rules": ["JAVA-SQLI"]},
+                    }
+                return {
+                    "issues": [{
+                        "path": "/orders/{id}",
+                        "http_method": "DELETE",
+                        "handler": "del",
+                        "cwe": "CWE-306",
+                        "severity": "high",
+                        "risk_summary": "DELETE endpoint lacks @PreAuthorize and ownership check.",
+                        "recommendation": "Add @PreAuthorize and verify order owner.",
+                    }]
+                }
+
+            learned_path = os.path.join(td, "learned_rules.json")
+            reviewer = AIReviewer(model="mock-llm", transport=mock_transport)
+            rep = reviewer.run_full_review(res, learn_rules_path=learned_path)
+            self.assertTrue(rep["enabled"])
+            self.assertEqual(rep["finding_reviews"][0]["verdict"], "confirmed")
+            self.assertEqual(rep["auth_issues"][0]["cwe"], "CWE-306")
+            self.assertTrue(os.path.exists(learned_path))
+            with open(learned_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved["sanitizers"][0]["name"], "CorpSqlGuard.clean")
 
 
 if __name__ == "__main__":

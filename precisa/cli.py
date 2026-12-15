@@ -4,6 +4,7 @@ import json
 import os
 import sys
 
+from precisa.ai_review import AIReviewer
 from precisa.analyzer import ProjectAnalyzer
 from precisa.custom_rules import load_custom_rules
 from precisa.daemon import SecuritySentinel, init_ci
@@ -11,10 +12,11 @@ from precisa.sarif import to_sarif
 from precisa.server import run_server
 
 
-def _fmt_text(result, show_suppressed=False, base_dir=None):
+def _fmt_text(result, show_suppressed=False, show_surface=False, ai_report=None, base_dir=None):
     lines = []
     findings = result["findings"]
     suppressed = result["suppressed"]
+    surface = result.get("attack_surface", [])
 
     def rel(p):
         if base_dir:
@@ -53,6 +55,42 @@ def _fmt_text(result, show_suppressed=False, base_dir=None):
             lines.append("  [SUPPRESSED %s @ %s:%d] stage=%s | %s" % (
                 s.rule_id, rel(s.file), s.line, s.failed_stage, s.reason
             ))
+
+    if show_surface and surface:
+        lines.append("")
+        lines.append("--- HTTP Attack Surface & Auth Inventory (%d endpoint(s)) ---" % len(surface))
+        for ep in surface:
+            auth_tag = ep["auth_level"]
+            anns = (" " + ",".join(ep["auth_annotations"])) if ep["auth_annotations"] else ""
+            lines.append("  [%s] %-6s %-28s -> %s.%s (%s:%d)%s" % (
+                auth_tag, ep["http_method"], ep["path"], ep["controller"], ep["handler"],
+                rel(ep["file"]), ep["line"], anns
+            ))
+
+    if ai_report is not None:
+        lines.append("")
+        if not ai_report.get("enabled"):
+            lines.append("--- AI Review Skipped: %s ---" % ai_report.get("error", "not configured"))
+        else:
+            lines.append("--- AI Adversarial Review (model=%s) ---" % ai_report.get("model", ""))
+            for rv in ai_report.get("finding_reviews", []):
+                lines.append("  [%s | sev=%s] %s @ %s:%d — %s" % (
+                    rv["verdict"].upper(), rv["adjusted_severity"], rv["rule_id"],
+                    rel(rv["file"]), rv["line"], rv["reason"]
+                ))
+                if rv.get("poc_sketch"):
+                    lines.append("    PoC: %s" % rv["poc_sketch"])
+            for iss in ai_report.get("auth_issues", []):
+                if "error" in iss:
+                    lines.append("  [AUTH-AUDIT ERROR] %s" % iss["error"])
+                else:
+                    lines.append("  [AUTH/%s | %s] %s %s (%s) — %s" % (
+                        iss.get("cwe", "CWE-306"), str(iss.get("severity", "medium")).upper(),
+                        iss.get("http_method", ""), iss.get("path", ""),
+                        iss.get("handler", ""), iss.get("risk_summary", "")
+                    ))
+            if ai_report.get("learned_sanitizers"):
+                lines.append("  [LEARNED] %d private sanitizer(s) discovered" % len(ai_report["learned_sanitizers"]))
     return "\n".join(lines)
 
 
@@ -70,9 +108,22 @@ def cmd_scan(args):
     target = os.path.abspath(args.path)
     base_dir = target if os.path.isdir(target) else os.path.dirname(target)
     res = analyzer.scan_path(target)
+    ai_report = None
+    if getattr(args, "ai_review", False):
+        reviewer = AIReviewer(
+            base_url=getattr(args, "ai_base_url", None),
+            model=getattr(args, "ai_model", None),
+        )
+        ai_report = reviewer.run_full_review(res, learn_rules_path=getattr(args, "learn_rules", None))
 
     if args.format == "text":
-        out_str = _fmt_text(res, show_suppressed=args.show_suppressed, base_dir=base_dir)
+        out_str = _fmt_text(
+            res,
+            show_suppressed=args.show_suppressed,
+            show_surface=getattr(args, "surface", False),
+            ai_report=ai_report,
+            base_dir=base_dir,
+        )
     elif args.format == "json":
         payload = {
             "files_scanned": res["files_scanned"],
@@ -81,6 +132,10 @@ def cmd_scan(args):
         }
         if args.show_suppressed:
             payload["suppressed"] = [s.to_dict() for s in res["suppressed"]]
+        if getattr(args, "surface", False):
+            payload["attack_surface"] = res.get("attack_surface", [])
+        if ai_report is not None:
+            payload["ai_review"] = ai_report
         out_str = json.dumps(payload, indent=2, ensure_ascii=False)
     elif args.format == "sarif":
         out_str = json.dumps(to_sarif(res["findings"], base_dir=base_dir), indent=2, ensure_ascii=False)
@@ -146,6 +201,16 @@ def build_parser():
                         help="Output format (default: text)")
     p_scan.add_argument("--show-suppressed", action="store_true",
                         help="Show candidates rejected by the 5-stage Zero-FP Proof Pipeline and why")
+    p_scan.add_argument("--surface", action="store_true",
+                        help="Print static HTTP attack surface & endpoint auth annotation inventory")
+    p_scan.add_argument("--ai-review", action="store_true",
+                        help="Enable optional LLM adversarial review, IDOR/auth audit & sanitizer learning")
+    p_scan.add_argument("--ai-model", default=None,
+                        help="LLM model for --ai-review (default: PRECISA_AI_MODEL or gpt-4o-mini)")
+    p_scan.add_argument("--ai-base-url", default=None,
+                        help="OpenAI-compatible base URL (supports OpenAI/Gemini/DeepSeek/Ollama)")
+    p_scan.add_argument("--learn-rules", default=None,
+                        help="Save AI-discovered private sanitizers into a Precisa JSON rules file")
     p_scan.add_argument("--audit", action="store_true",
                         help="Enable audit-tier pattern checks (e.g. hardcoded secrets)")
     p_scan.add_argument("--rules", default=None,

@@ -1054,6 +1054,8 @@ class _JavaMethodInterpreter(object):
                 is_sql = (
                     recv_type in SQL_TYPES
                     or (recv_name and (recv_name in SQL_RECEIVER_NAMES or any(s in recv_name.lower() for s in ("stmt", "jdbc", "conn", "entitymanager", "session"))))
+                    or (isinstance(recv_node, jp.CallExpr) and isinstance(recv_node.callee, jp.MemberAccess)
+                        and recv_node.callee.attr in ("createStatement", "prepareStatement", "getSession", "openSession", "createEntityManager"))
                 )
                 if is_sql and arg_avs:
                     # PreparedStatement.executeQuery() with 0 args is already skipped by `and arg_avs`.

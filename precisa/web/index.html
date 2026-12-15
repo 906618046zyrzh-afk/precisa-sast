@@ -212,6 +212,7 @@
         <div class="tabs">
           <button class="tab active" id="tabFnd" onclick="switchResTab('findings', this)">已证成漏洞 (<span id="cntFnd">0</span>)</button>
           <button class="tab" id="tabSup" onclick="switchResTab('suppressed', this)">证明拦截详情 (<span id="cntSup">0</span>)</button>
+          <button class="tab" id="tabSurf" onclick="switchResTab('surface', this)">接口攻击面 (<span id="cntSurf">0</span>)</button>
         </div>
         <div class="btn-group">
           <button class="btn" onclick="downloadExport('sarif')">导出 SARIF 2.1.0</button>
@@ -362,6 +363,19 @@ function switchResTab(t, el) {
 function renderResults() {
   const pane = document.getElementById("resultPane");
   if (!lastData) return;
+  if (curResTab === "surface") {
+    const eps = lastData.attack_surface || [];
+    if (!eps.length) {
+      pane.innerHTML = '<div class="empty">当前扫描未发现 HTTP 接口端点。</div>';
+      return;
+    }
+    pane.innerHTML = '<table><thead><tr><th>Method</th><th>Path</th><th>Handler</th><th>鉴权状态</th></tr></thead><tbody>' +
+      eps.map(ep => {
+        const cls = ep.auth_level === "annotated_protected" ? "b-safe" : (ep.auth_level === "public_explicit" ? "b-cwe" : "b-med");
+        return `<tr><td><code>${esc(ep.http_method)}</code></td><td><code>${esc(ep.path)}</code></td><td>${esc(ep.controller)}.${esc(ep.handler)}</td><td><span class="badge ${cls}">${esc(ep.auth_level)}</span></td></tr>`;
+      }).join("") + '</tbody></table>';
+    return;
+  }
   const list = curResTab === "findings" ? (lastData.findings || []) : (lastData.suppressed || []);
   if (!list.length) {
     pane.innerHTML = curResTab === "findings"
@@ -405,6 +419,7 @@ function updateStats(d) {
   document.getElementById("kTime").textContent = d.elapsed_ms || 0;
   document.getElementById("cntFnd").textContent = (d.findings || []).length;
   document.getElementById("cntSup").textContent = (d.suppressed || []).length;
+  document.getElementById("cntSurf").textContent = (d.attack_surface || []).length;
   renderResults();
 }
 
