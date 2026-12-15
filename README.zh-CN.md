@@ -2,7 +2,7 @@
   <img src="precisa/web/logo.svg" width="110" alt="Precisa 精盾 SAST Logo" />
 </p>
 
-<h1 align="center">Precisa（精盾 SAST）</h1>
+<h1 align="center">Precisa</h1>
 
 <p align="center">
   <strong>基于五阶段证明流水线的近零误报多语言静态安全分析与双智能体深度审计引擎</strong>
