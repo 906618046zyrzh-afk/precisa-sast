@@ -14,9 +14,11 @@ from precisa.integrations import (
     GitLabClient,
     JiraCloudClient,
     build_n8n_event,
+    prepare_git_repo,
     send_n8n_webhook,
     to_gitlab_sast,
     to_junit_xml,
+    to_n8n_cli_json,
 )
 from precisa.sarif import to_sarif
 from precisa.server import run_server
@@ -175,110 +177,140 @@ def cmd_scan(args):
     custom = load_custom_rules(args.rules) if args.rules else None
     langs = _parse_langs(getattr(args, "lang", None))
     analyzer = ProjectAnalyzer(audit=args.audit, custom_rules=custom, languages=langs)
-    target = os.path.abspath(args.path)
-    base_dir = target if os.path.isdir(target) else os.path.dirname(target)
-    res = analyzer.scan_path(target)
 
-    # Incremental baseline diff vs full scan
-    diff = None
-    scan_mode = "full"
-    if getattr(args, "baseline", None):
-        scan_mode = "incremental"
-        base_fps = load_baseline(args.baseline)
-        diff = diff_against_baseline(res["findings"], base_fps)
-    if getattr(args, "save_baseline", None):
-        save_baseline(args.save_baseline, res["findings"], base_dir=base_dir)
-
-    active_findings = diff["new_findings"] if diff is not None else res["findings"]
-    resolved_fps = diff["resolved_fingerprints"] if diff is not None else []
-
-    ai_report = None
-    deep_report = None
-    if getattr(args, "deep_audit", False):
-        auditor = DeepAuditor(
-            base_url=getattr(args, "ai_base_url", None),
-            model=getattr(args, "ai_model", None),
-            max_explorer_steps=getattr(args, "deep_steps", 10),
-            cfr_jar=getattr(args, "cfr_jar", None),
+    repo_meta = None
+    cleanup_repo = None
+    if getattr(args, "git_url", None):
+        target, repo_meta, cleanup_repo = prepare_git_repo(
+            args.git_url,
+            ref=getattr(args, "git_ref", None),
+            token=getattr(args, "git_token", None),
+            cache_dir=getattr(args, "git_cache_dir", None),
         )
-        deep_report = auditor.run_deep_audit(base_dir, res, learn_rules_path=getattr(args, "learn_rules", None))
-    elif getattr(args, "ai_review", False):
-        reviewer = AIReviewer(
-            base_url=getattr(args, "ai_base_url", None),
-            model=getattr(args, "ai_model", None),
-            cache_path=getattr(args, "ai_cache", None),
-        )
-        ai_report = reviewer.run_full_review(res, learn_rules_path=getattr(args, "learn_rules", None))
+        base_dir = target
+    else:
+        if not getattr(args, "path", None):
+            raise ValueError("either <path> or --git-url must be provided")
+        target = os.path.abspath(args.path)
+        base_dir = target if os.path.isdir(target) else os.path.dirname(target)
 
-    # Optional enterprise outbound notifications (n8n, GitLab MR, Jira Cloud)
-    if getattr(args, "n8n_webhook", None):
-        ev = build_n8n_event(
-            "scan.completed", res, scan_mode=scan_mode, diff=diff,
-            ai_report=ai_report, deep_report=deep_report,
-        )
-        send_n8n_webhook(args.n8n_webhook, ev, secret=getattr(args, "n8n_secret", None))
+    try:
+        res = analyzer.scan_path(target)
 
-    if getattr(args, "gitlab_url", None) and getattr(args, "gitlab_token", None) and getattr(args, "gitlab_project_id", None) and getattr(args, "gitlab_mr_iid", None):
-        gl = GitLabClient(args.gitlab_url, args.gitlab_token)
-        gl.post_mr_report(args.gitlab_project_id, args.gitlab_mr_iid, active_findings, scan_mode=scan_mode, base_dir=base_dir)
+        # Incremental baseline diff vs full scan
+        diff = None
+        scan_mode = "full"
+        if getattr(args, "baseline", None):
+            scan_mode = "incremental"
+            base_fps = load_baseline(args.baseline)
+            diff = diff_against_baseline(res["findings"], base_fps)
+        if getattr(args, "save_baseline", None):
+            save_baseline(args.save_baseline, res["findings"], base_dir=base_dir)
 
-    if getattr(args, "jira_url", None) and getattr(args, "jira_email", None) and getattr(args, "jira_token", None) and getattr(args, "jira_project", None):
-        jc = JiraCloudClient(args.jira_url, args.jira_email, args.jira_token, args.jira_project)
-        jc.sync_findings(active_findings, resolved_fingerprints=resolved_fps, base_dir=base_dir)
+        active_findings = diff["new_findings"] if diff is not None else res["findings"]
+        resolved_fps = diff["resolved_fingerprints"] if diff is not None else []
 
-    if args.format == "text":
-        out_str = _fmt_text(
-            res,
-            show_suppressed=args.show_suppressed,
-            show_surface=getattr(args, "surface", False),
-            full_chain=getattr(args, "full_chain", False),
-            diff=diff,
-            ai_report=ai_report,
-            deep_report=deep_report,
-            base_dir=base_dir,
-        )
-    elif args.format == "json":
-        payload = {
-            "scan_mode": scan_mode,
-            "files_scanned": res["files_scanned"],
-            "files_by_language": res.get("files_by_language", {}),
-            "findings": [f.to_dict() for f in active_findings],
-        }
-        if diff is not None:
-            payload["baseline_diff"] = {
-                "new_count": len(diff["new_findings"]),
-                "existing_count": len(diff["existing_findings"]),
-                "resolved_count": len(diff["resolved_fingerprints"]),
-                "resolved_fingerprints": diff["resolved_fingerprints"],
+        ai_report = None
+        deep_report = None
+        if getattr(args, "deep_audit", False):
+            auditor = DeepAuditor(
+                base_url=getattr(args, "ai_base_url", None),
+                model=getattr(args, "ai_model", None),
+                max_explorer_steps=getattr(args, "deep_steps", 10),
+                cfr_jar=getattr(args, "cfr_jar", None),
+            )
+            deep_report = auditor.run_deep_audit(base_dir, res, learn_rules_path=getattr(args, "learn_rules", None))
+        elif getattr(args, "ai_review", False):
+            reviewer = AIReviewer(
+                base_url=getattr(args, "ai_base_url", None),
+                model=getattr(args, "ai_model", None),
+                cache_path=getattr(args, "ai_cache", None),
+            )
+            ai_report = reviewer.run_full_review(res, learn_rules_path=getattr(args, "learn_rules", None))
+
+        # Optional enterprise outbound notifications (n8n, GitLab MR, Jira Cloud)
+        if getattr(args, "n8n_webhook", None):
+            ev = build_n8n_event(
+                "scan.completed", res, scan_mode=scan_mode, diff=diff,
+                ai_report=ai_report, deep_report=deep_report, meta=repo_meta,
+            )
+            send_n8n_webhook(args.n8n_webhook, ev, secret=getattr(args, "n8n_secret", None))
+
+        if getattr(args, "gitlab_url", None) and getattr(args, "gitlab_token", None) and getattr(args, "gitlab_project_id", None) and getattr(args, "gitlab_mr_iid", None):
+            gl = GitLabClient(args.gitlab_url, args.gitlab_token)
+            gl.post_mr_report(args.gitlab_project_id, args.gitlab_mr_iid, active_findings, scan_mode=scan_mode, base_dir=base_dir)
+
+        if getattr(args, "jira_url", None) and getattr(args, "jira_email", None) and getattr(args, "jira_token", None) and getattr(args, "jira_project", None):
+            jc = JiraCloudClient(args.jira_url, args.jira_email, args.jira_token, args.jira_project)
+            jc.sync_findings(active_findings, resolved_fingerprints=resolved_fps, base_dir=base_dir)
+
+        if args.format == "text":
+            out_str = _fmt_text(
+                res,
+                show_suppressed=args.show_suppressed,
+                show_surface=getattr(args, "surface", False),
+                full_chain=getattr(args, "full_chain", False),
+                diff=diff,
+                ai_report=ai_report,
+                deep_report=deep_report,
+                base_dir=base_dir,
+            )
+        elif args.format == "json":
+            payload = {
+                "scan_mode": scan_mode,
+                "repo": repo_meta or {},
+                "files_scanned": res["files_scanned"],
+                "files_by_language": res.get("files_by_language", {}),
+                "findings": [f.to_dict() for f in active_findings],
             }
-        if args.show_suppressed:
-            payload["suppressed"] = [s.to_dict() for s in res["suppressed"]]
-        if getattr(args, "surface", False):
-            payload["attack_surface"] = res.get("attack_surface", [])
-        if ai_report is not None:
-            payload["ai_review"] = ai_report
-        if deep_report is not None:
-            payload["deep_audit"] = deep_report
-        out_str = json.dumps(payload, indent=2, ensure_ascii=False)
-    elif args.format == "sarif":
-        out_str = json.dumps(to_sarif(active_findings, base_dir=base_dir), indent=2, ensure_ascii=False)
-    elif args.format == "gitlab":
-        out_str = json.dumps(to_gitlab_sast(active_findings, base_dir=base_dir), indent=2, ensure_ascii=False)
-    elif args.format == "junit":
-        out_str = to_junit_xml(active_findings, files_scanned=res["files_scanned"], base_dir=base_dir)
-    else:
-        raise ValueError("unsupported format %r" % args.format)
+            if diff is not None:
+                payload["baseline_diff"] = {
+                    "new_count": len(diff["new_findings"]),
+                    "existing_count": len(diff["existing_findings"]),
+                    "resolved_count": len(diff["resolved_fingerprints"]),
+                    "resolved_fingerprints": diff["resolved_fingerprints"],
+                }
+            if args.show_suppressed:
+                payload["suppressed"] = [s.to_dict() for s in res["suppressed"]]
+            if getattr(args, "surface", False):
+                payload["attack_surface"] = res.get("attack_surface", [])
+            if ai_report is not None:
+                payload["ai_review"] = ai_report
+            if deep_report is not None:
+                payload["deep_audit"] = deep_report
+            out_str = json.dumps(payload, indent=2, ensure_ascii=False)
+        elif args.format == "n8n":
+            out_str = json.dumps(
+                to_n8n_cli_json(
+                    res, active_findings=active_findings, scan_mode=scan_mode, diff=diff,
+                    ai_report=ai_report, deep_report=deep_report, base_dir=base_dir, repo_meta=repo_meta,
+                ),
+                indent=2, ensure_ascii=False,
+            )
+        elif args.format == "sarif":
+            out_str = json.dumps(to_sarif(active_findings, base_dir=base_dir), indent=2, ensure_ascii=False)
+        elif args.format == "gitlab":
+            out_str = json.dumps(to_gitlab_sast(active_findings, base_dir=base_dir), indent=2, ensure_ascii=False)
+        elif args.format == "junit":
+            out_str = to_junit_xml(active_findings, files_scanned=res["files_scanned"], base_dir=base_dir)
+        else:
+            raise ValueError("unsupported format %r" % args.format)
 
-    if args.out:
-        d = os.path.dirname(args.out)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        with open(args.out, "w", encoding="utf-8") as f:
-            f.write(out_str + "\n")
-    else:
-        print(out_str)
+        if args.out:
+            d = os.path.dirname(args.out)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            with open(args.out, "w", encoding="utf-8") as f:
+                f.write(out_str + "\n")
+        else:
+            print(out_str)
 
-    return 1 if active_findings else 0
+        if getattr(args, "exit_zero", False):
+            return 0
+        return 1 if active_findings else 0
+    finally:
+        if cleanup_repo is not None:
+            cleanup_repo()
 
 
 def cmd_watch(args):
@@ -322,12 +354,23 @@ def build_parser():
     )
     sub = ap.add_subparsers(dest="cmd")
 
-    p_scan = sub.add_parser("scan", help="Scan a file or directory for proven security vulnerabilities")
-    p_scan.add_argument("path", help="Target source file or directory (.py, .java, .js, .ts, .jsx, .tsx)")
+    p_scan = sub.add_parser("scan", help="Scan a file, directory, or GitLab/Git repo URL for proven vulnerabilities")
+    p_scan.add_argument("path", nargs="?", default=None,
+                        help="Target local source file or directory (omit when using --git-url)")
+    p_scan.add_argument("--git-url", default=None,
+                        help="Clone/update a local GitLab/Git repository URL directly before scanning")
+    p_scan.add_argument("--git-ref", default=None,
+                        help="Git branch, tag, or commit SHA to scan with --git-url")
+    p_scan.add_argument("--git-token", default=None,
+                        help="GitLab access token (or set PRECISA_GIT_TOKEN / GITLAB_TOKEN)")
+    p_scan.add_argument("--git-cache-dir", default=None,
+                        help="Reusable local directory to cache Git clones for fast repeated scans")
     p_scan.add_argument("--lang", default=None,
                         help="Comma-separated languages to scan (e.g. java, python, javascript; default: all)")
-    p_scan.add_argument("--format", default="text", choices=["text", "json", "sarif", "gitlab", "junit"],
-                        help="Output format (default: text; supports sarif, gitlab SAST v15, junit XML)")
+    p_scan.add_argument("--format", default="text", choices=["text", "json", "n8n", "sarif", "gitlab", "junit"],
+                        help="Output format (default: text; use 'n8n' for Jira-ready n8n Execute Command JSON)")
+    p_scan.add_argument("--exit-zero", action="store_true",
+                        help="Always exit 0 even when findings exist (recommended for n8n Execute Command nodes)")
     p_scan.add_argument("--full-chain", action="store_true",
                         help="Render full call stack frames, enclosing symbols, and +/-4-line code context")
     p_scan.add_argument("--baseline", default=None,

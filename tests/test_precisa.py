@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -626,6 +627,51 @@ class TestPrecisaEngine(unittest.TestCase):
             rv2.review_findings(res["findings"])
             self.assertEqual(call_count["n"], 1)
             self.assertEqual(rv2.cache_hits, 1)
+
+    def test_n8n_cli_git_url_and_exit_zero(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = os.path.join(td, "gitlab_sim_repo")
+            os.makedirs(repo)
+            with open(os.path.join(repo, "TransferController.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.web.bind.annotation.*;\n"
+                    "import java.sql.*;\n"
+                    "@RestController\n"
+                    "public class TransferController {\n"
+                    "    private Connection conn;\n"
+                    "    @PostMapping(\"/transfer\")\n"
+                    "    public void run(@RequestParam String acct) throws Exception {\n"
+                    "        conn.createStatement().executeQuery(\"SELECT * FROM acct WHERE id = '\" + acct + \"'\");\n"
+                    "    }\n"
+                    "}\n"
+                )
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "ci@fin.local"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            out_json = os.path.join(td, "n8n_out.json")
+            cache_dir = os.path.join(td, "git_cache")
+            rc = cli_main([
+                "scan",
+                "--git-url", "file://" + repo,
+                "--git-cache-dir", cache_dir,
+                "--format", "n8n",
+                "--exit-zero",
+                "--out", out_json,
+            ])
+            self.assertEqual(rc, 0)
+            with open(out_json, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(data["schema"], "precisa-n8n-cli/v1")
+            self.assertEqual(data["summary"]["actionable_count"], 1)
+            item = data["items"][0]
+            self.assertEqual(item["rule_id"], "JAVA-SQLI")
+            self.assertIn("[Precisa SAST][CWE-89]", item["jira_summary"])
+            self.assertIn("Full-Chain Call Stack", item["jira_description"])
+            self.assertTrue(any(lbl.startswith("precisa-fp-") for lbl in item["jira_labels"]))
+            self.assertTrue(len(data["repo"]["commit"]) == 40)
 
 
 if __name__ == "__main__":

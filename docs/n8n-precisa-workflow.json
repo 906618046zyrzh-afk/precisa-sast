@@ -1,12 +1,12 @@
 {
-  "name": "Precisa SAST — Financial SecOps (GitLab MR + Nightly Full -> Jira Cloud)",
+  "name": "Precisa CLI -> n8n -> Jira Cloud (GitLab Incremental MR + Nightly Full)",
   "nodes": [
     {
       "id": "1",
       "name": "GitLab MR Webhook (Local)",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
-      "position": [200, 220],
+      "position": [180, 220],
       "parameters": {
         "httpMethod": "POST",
         "path": "precisa-gitlab-mr",
@@ -18,7 +18,7 @@
       "name": "Nightly Full Scan Cron (02:00)",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [200, 440],
+      "position": [180, 460],
       "parameters": {
         "rule": {
           "interval": [{ "field": "cronExpression", "expression": "0 2 * * *" }]
@@ -27,101 +27,59 @@
     },
     {
       "id": "3",
-      "name": "Trigger Precisa Async Job (Incremental)",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [480, 220],
+      "name": "Precisa CLI Scan (Incremental MR)",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [440, 220],
       "parameters": {
-        "method": "POST",
-        "url": "http://localhost:8080/api/jobs",
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ path: '.', mode: 'incremental', baseline: '.precisa-baseline.json', ai_review: true, callback_url: 'http://localhost:5678/webhook/precisa-result', meta: { project_id: $json.project?.id, mr_iid: $json.object_attributes?.iid } }) }}"
+        "command": "=python3 -m precisa scan --git-url \"{{ $json.project.git_http_url }}\" --git-ref \"{{ $json.object_attributes.source_branch }}\" --git-cache-dir /tmp/precisa-repos --baseline /tmp/precisa-baselines/{{ $json.project.id }}.json --format n8n --exit-zero"
       }
     },
     {
       "id": "4",
-      "name": "Trigger Precisa Async Job (Full Deep Audit)",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [480, 440],
+      "name": "Precisa CLI Scan (Nightly Full + Deep Audit)",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [440, 460],
       "parameters": {
-        "method": "POST",
-        "url": "http://localhost:8080/api/jobs",
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ path: '.', mode: 'full', deep_audit: true, save_baseline: '.precisa-baseline.json', callback_url: 'http://localhost:5678/webhook/precisa-result' }) }}"
+        "command": "python3 -m precisa scan --git-url \"http://gitlab.local/fin/core-service.git\" --git-ref main --git-cache-dir /tmp/precisa-repos --save-baseline /tmp/precisa-baselines/core-service.json --surface --ai-review --ai-cache /tmp/precisa-ai-cache.json --format n8n --exit-zero"
       }
     },
     {
       "id": "5",
-      "name": "Precisa Scan Callback Receiver",
-      "type": "n8n-nodes-base.webhook",
+      "name": "Parse Precisa JSON Output",
+      "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [200, 700],
+      "position": [700, 340],
       "parameters": {
-        "httpMethod": "POST",
-        "path": "precisa-result",
-        "responseMode": "onReceived"
+        "jsCode": "const raw = $input.first().json.stdout || '{}';\nconst data = JSON.parse(raw);\nreturn (data.items || []).map(item => ({ json: item }));"
       }
     },
     {
       "id": "6",
-      "name": "Has New/Proven Findings?",
-      "type": "n8n-nodes-base.if",
-      "typeVersion": 2,
-      "position": [480, 700],
-      "parameters": {
-        "conditions": {
-          "number": [{ "value1": "={{ $json.summary.total_findings }}", "operation": "larger", "value2": 0 }]
-        }
-      }
-    },
-    {
-      "id": "7",
-      "name": "Create Jira Cloud Issue (SaaS)",
+      "name": "Push Finding to Jira Cloud (SaaS)",
       "type": "n8n-nodes-base.jira",
       "typeVersion": 1,
-      "position": [760, 620],
+      "position": [960, 340],
       "parameters": {
         "resource": "issue",
         "operation": "create",
         "project": "SEC",
         "issueType": "Bug",
-        "summary": "=[Precisa SAST] {{ $json.findings[0].cwe }} {{ $json.findings[0].title }}",
+        "summary": "={{ $json.jira_summary }}",
         "additionalFields": {
-          "description": "={{ JSON.stringify($json.findings[0].call_stack, null, 2) }}"
+          "priority": "={{ $json.jira_priority }}",
+          "labels": "={{ $json.jira_labels }}",
+          "description": "={{ $json.jira_description }}"
         }
-      }
-    },
-    {
-      "id": "8",
-      "name": "Post GitLab MR Comment (Local)",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [760, 800],
-      "parameters": {
-        "method": "POST",
-        "url": "=http://gitlab.local/api/v4/projects/{{ $json.meta.project_id }}/merge_requests/{{ $json.meta.mr_iid }}/notes",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [{ "name": "PRIVATE-TOKEN", "value": "={{ $env.GITLAB_TOKEN }}" }]
-        },
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ body: 'Precisa SAST found ' + $json.summary.total_findings + ' proven finding(s).' }) }}"
       }
     }
   ],
   "connections": {
-    "GitLab MR Webhook (Local)": { "main": [[{ "node": "Trigger Precisa Async Job (Incremental)", "type": "main", "index": 0 }]] },
-    "Nightly Full Scan Cron (02:00)": { "main": [[{ "node": "Trigger Precisa Async Job (Full Deep Audit)", "type": "main", "index": 0 }]] },
-    "Precisa Scan Callback Receiver": { "main": [[{ "node": "Has New/Proven Findings?", "type": "main", "index": 0 }]] },
-    "Has New/Proven Findings?": {
-      "main": [[
-        { "node": "Create Jira Cloud Issue (SaaS)", "type": "main", "index": 0 },
-        { "node": "Post GitLab MR Comment (Local)", "type": "main", "index": 0 }
-      ]]
-    }
+    "GitLab MR Webhook (Local)": { "main": [[{ "node": "Precisa CLI Scan (Incremental MR)", "type": "main", "index": 0 }]] },
+    "Nightly Full Scan Cron (02:00)": { "main": [[{ "node": "Precisa CLI Scan (Nightly Full + Deep Audit)", "type": "main", "index": 0 }]] },
+    "Precisa CLI Scan (Incremental MR)": { "main": [[{ "node": "Parse Precisa JSON Output", "type": "main", "index": 0 }]] },
+    "Precisa CLI Scan (Nightly Full + Deep Audit)": { "main": [[{ "node": "Parse Precisa JSON Output", "type": "main", "index": 0 }]] },
+    "Parse Precisa JSON Output": { "main": [[{ "node": "Push Finding to Jira Cloud (SaaS)", "type": "main", "index": 0 }]] }
   }
 }
