@@ -223,6 +223,38 @@ class DeepAuditor(object):
 
         return _extract_json_obj(final_content), steps_used, last_node
 
+    def _verify_grounding(self, toolbox, cand, rev_data):
+        """Deterministic anti-hallucination check: verify cited file, line range & optional quote on disk."""
+        rel_path = str(cand.get("file", "")).strip()
+        if not rel_path:
+            return False, "missing file path in candidate"
+        try:
+            full = toolbox._safe_path(rel_path)
+        except ValueError:
+            return False, "cited file escapes repository root: %r" % rel_path
+        if not os.path.isfile(full):
+            return False, "cited file does not exist on disk: %r" % rel_path
+        try:
+            with open(full, "r", encoding="utf-8", errors="replace") as f:
+                file_lines = f.readlines()
+        except OSError:
+            return False, "unable to read cited file: %r" % rel_path
+        try:
+            ln = int(cand.get("line", 1))
+        except (TypeError, ValueError):
+            ln = 0
+        if ln < 1 or ln > max(1, len(file_lines)):
+            return False, "cited line %d out of range (1..%d) in %s" % (ln, len(file_lines), rel_path)
+        quote = str(rev_data.get("evidence_quote", "") or "").strip()
+        if quote:
+            norm_q = " ".join(quote.split())
+            s = max(0, ln - 16)
+            e = min(len(file_lines), ln + 16)
+            window = " ".join(" ".join(file_lines[s:e]).split())
+            if norm_q not in window:
+                return False, "cited evidence_quote not found near %s:%d" % (rel_path, ln)
+        return True, ""
+
     def run_deep_audit(self, root_dir, scan_result, learn_rules_path=None):
         if not self.is_configured():
             return {
@@ -343,10 +375,20 @@ class DeepAuditor(object):
             if verdict not in ("confirmed", "refuted", "inconclusive"):
                 verdict = "inconclusive"
 
+            hallucination_note = None
+            if verdict == "confirmed":
+                ok_ground, reason_ground = self._verify_grounding(toolbox, cand, rev_data)
+                if not ok_ground:
+                    verdict = "inconclusive"
+                    hallucination_note = reason_ground
+
             entry = dict(cand)
             entry["verdict"] = verdict
             entry["adjusted_severity"] = str(rev_data.get("adjusted_severity", cand.get("severity", "medium"))).lower()
             entry["review_reason"] = str(rev_data.get("reason", ""))
+            if hallucination_note:
+                entry["hallucination_guard"] = hallucination_note
+                entry["review_reason"] = ("%s [Anti-Hallucination Guard: %s]" % (entry["review_reason"], hallucination_note)).strip()
             entry["poc_sketch"] = str(rev_data.get("poc_sketch", ""))
 
             graph.add_node(

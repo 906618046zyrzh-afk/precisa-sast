@@ -236,7 +236,7 @@ JAVA_RECEIVER_PROPAGATORS = {
     "get", "getOrDefault", "remove", "first", "last", "next", "nextLine", "nextElement",
     "readLine", "readAllBytes", "toPath", "toFile", "toAbsolutePath", "normalize",
     "toCanonicalPath", "getCanonicalPath", "getAbsolutePath", "getPath",
-    "resolve", "getValue", "getOriginalFilename", "getName", "asText", "getHeader", "nextToken", "toArray",
+    "resolve", "getValue", "getOriginalFilename", "getName", "asText", "getHeader", "nextToken", "toArray", "useDelimiter",
     "orElse", "orElseGet", "orElseThrow", "map", "flatMap", "getProperty",
     "getParameterNames", "getHeaderNames", "values", "keySet", "entrySet",
 }

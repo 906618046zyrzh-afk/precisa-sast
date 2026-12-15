@@ -69,7 +69,7 @@ class JavaEnv(object):
                  request_vars=None, response_vars=None,
                  writer_vars=None, xxe_safe_vars=None, yaml_safe_vars=None,
                  default_typing_vars=None, xstream_safe_vars=None, spel_safe_ctx_vars=None,
-                 pb_cmds=None, response_plain=False, reachable=True):
+                 qlexpress_safe=False, pb_cmds=None, response_plain=False, reachable=True):
         self.vars = dict(vars_map or {})
         self.var_types = dict(var_types or {})
         self.map_keys = {k: dict(v) for k, v in (map_keys or {}).items()}
@@ -83,6 +83,7 @@ class JavaEnv(object):
         self.default_typing_vars = set(default_typing_vars or ())
         self.xstream_safe_vars = set(xstream_safe_vars or ())
         self.spel_safe_ctx_vars = set(spel_safe_ctx_vars or ())
+        self.qlexpress_safe = qlexpress_safe
         self.pb_cmds = {k: list(v) for k, v in (pb_cmds or {}).items()}
         self.response_plain = response_plain
         self.reachable = reachable
@@ -93,7 +94,7 @@ class JavaEnv(object):
             self.request_vars, self.response_vars,
             self.writer_vars, self.xxe_safe_vars, self.yaml_safe_vars,
             self.default_typing_vars, self.xstream_safe_vars, self.spel_safe_ctx_vars,
-            self.pb_cmds, self.response_plain, self.reachable,
+            self.qlexpress_safe, self.pb_cmds, self.response_plain, self.reachable,
         )
 
     def get(self, name, fallback=None):
@@ -167,6 +168,7 @@ class JavaEnv(object):
             e1.default_typing_vars | e2.default_typing_vars,
             e1.xstream_safe_vars & e2.xstream_safe_vars,
             e1.spel_safe_ctx_vars & e2.spel_safe_ctx_vars,
+            e1.qlexpress_safe and e2.qlexpress_safe,
             merged_pb,
             e1.response_plain and e2.response_plain,
             True,
@@ -526,7 +528,8 @@ class JavaProjectAnalyzer(object):
                     env.set(p.name, AV((Flow("local", "main(String[] %s)" % p.name, (step,)),)))
                     continue
                 if has_web_ann or (is_route and stype not in ("Model", "ModelMap", "HttpSession", "Principal", "Authentication", "BindingResult", "Errors", "RedirectAttributes")):
-                    if stype in JAVA_SAFE_TYPES:
+                    is_arr = str(p.type_name or "").rstrip().endswith("[]")
+                    if stype in JAVA_SAFE_TYPES and not is_arr:
                         step = _step(mi.file_info.filepath, p, "typed HTTP parameter `%s %s`" % (stype, p.name))
                         f = Flow("remote", "HTTP parameter `%s`" % p.name, (step,)).cleanse(
                             (ALL,), "Java static safe primitive/value type (%s)" % stype, "type"
@@ -539,7 +542,7 @@ class JavaProjectAnalyzer(object):
             else:
                 step = _step(mi.file_info.filepath, p, "parameter `%s`" % p.name)
                 f = Flow("param", idx, (step,))
-                if stype in JAVA_SAFE_TYPES:
+                if stype in JAVA_SAFE_TYPES and not str(p.type_name or "").rstrip().endswith("[]"):
                     f = f.cleanse((ALL,), "Java static safe primitive/value type (%s)" % stype, "type")
                 env.set(p.name, AV((f,)))
         return env
@@ -583,8 +586,9 @@ class _JavaMethodInterpreter(object):
             self.exec_block(stmt, env)
 
         elif isinstance(stmt, jp.VarDecl):
+            is_arr = str(stmt.type_name or "").rstrip().endswith("[]")
             stype = _simple_name(stmt.type_name)
-            env.var_types[stmt.name] = stype
+            env.var_types[stmt.name] = (stype + "[]") if is_arr else stype
             av = self.eval_expr(stmt.init, env) if stmt.init is not None else EMPTY
             if stmt.init is not None:
                 cval = self._eval_const(stmt.init, env)
@@ -592,7 +596,7 @@ class _JavaMethodInterpreter(object):
                     env.const_vals[stmt.name] = cval
                 else:
                     env.const_vals.pop(stmt.name, None)
-            if stype in JAVA_SAFE_TYPES and av.tainted:
+            if stype in JAVA_SAFE_TYPES and not is_arr and av.tainted:
                 av = av.cleanse((ALL,), "Java safe variable type `%s`" % stype, "type")
             step = _step(self.fp, stmt, "assigned to `%s`" % stmt.name)
             env.set(stmt.name, av.step(step))
@@ -805,6 +809,7 @@ class _JavaMethodInterpreter(object):
         dst.default_typing_vars = src.default_typing_vars
         dst.xstream_safe_vars = src.xstream_safe_vars
         dst.spel_safe_ctx_vars = src.spel_safe_ctx_vars
+        dst.qlexpress_safe = src.qlexpress_safe
         dst.pb_cmds = src.pb_cmds
         dst.response_plain = src.response_plain
         dst.reachable = src.reachable
@@ -1011,8 +1016,8 @@ class _JavaMethodInterpreter(object):
             self._emit_sink("JAVA-SSTI", node, "new Template(...)", arg_avs[1], reachable=reachable)
             return arg_avs[1]
 
-        # Propagating wrapper constructors: URL, URI, StringReader, ByteArrayInputStream, ObjectInputStream, XMLDecoder, StreamSource, StringBuilder
-        if nt in ("URL", "URI", "StringReader", "BufferedReader", "InputStreamReader",
+        # Propagating wrapper constructors: URL, URI, StringReader, Scanner, ByteArrayInputStream, ObjectInputStream, XMLDecoder, StreamSource, StringBuilder
+        if nt in ("URL", "URI", "StringReader", "BufferedReader", "InputStreamReader", "Scanner",
                   "ByteArrayInputStream", "ObjectInputStream", "XMLDecoder",
                   "StreamSource", "InputSource", "StringBuilder", "StringBuffer",
                   "ArrayList", "LinkedList"):
@@ -1094,17 +1099,33 @@ class _JavaMethodInterpreter(object):
                     return self._eval_string_format(arg_avs[1:], node.args[1:], env)
                 return self._eval_string_format(arg_avs, node.args, env)
 
-            # String.valueOf / Objects.toString / URLDecoder.decode / Base64 / Paths.get
+            # String.valueOf / Objects.toString / URLDecoder.decode / Base64 / Paths.get (incl. fully-qualified java.nio.file.Paths.get)
             if (dotted in ("String.valueOf", "Objects.toString", "URI.create", "Paths.get", "Path.of",
                            "URLDecoder.decode", "java.net.URLDecoder.decode",
                            "Base64.getDecoder().decode", "Arrays.asList", "List.of", "Collections.singletonList")
-                    or dotted.endswith(".URLDecoder.decode") or dotted.endswith(".decodeBase64")):
-                return self._combine_file_args(arg_avs) if dotted in ("Paths.get", "Path.of") else join(arg_avs)
+                    or dotted.endswith(".URLDecoder.decode") or dotted.endswith(".decodeBase64")
+                    or dotted.endswith(".Paths.get") or dotted.endswith(".Path.of")):
+                is_path_join = dotted in ("Paths.get", "Path.of") or dotted.endswith(".Paths.get") or dotted.endswith(".Path.of")
+                return self._combine_file_args(arg_avs) if is_path_join else join(arg_avs)
 
-            # java.nio.file.Files.* sinks
-            if dotted.startswith("Files.") and dotted.split(".", 1)[1] in NIO_FILES_SINKS and arg_avs:
-                self._emit_sink("JAVA-PATH", node, dotted, arg_avs[0], reachable=reachable)
-                return arg_avs[0]
+            # java.nio.file.Files.* sinks (both short Files.X and FQN java.nio.file.Files.X)
+            if (dotted.startswith("Files.") or ".Files." in dotted) and arg_avs:
+                fm = dotted.rsplit(".", 1)[1]
+                if fm in NIO_FILES_SINKS:
+                    self._emit_sink("JAVA-PATH", node, "Files.%s" % fm, arg_avs[0], reachable=reachable)
+                    return arg_avs[0]
+
+            # JDBC Attack: DriverManager.getConnection(taintedJdbcUrl) (CVE-2022-21724 / MySQL / DB2 / H2 RCE)
+            if (dotted == "DriverManager.getConnection" or dotted.endswith(".DriverManager.getConnection")) and arg_avs:
+                self._emit_sink("JAVA-DESER", node, "DriverManager.getConnection", arg_avs[0], reachable=reachable)
+                return EMPTY
+
+            # QLExpress security strategy hardening
+            if (dotted == "QLExpressRunStrategy.setForbidInvokeSecurityRiskMethods"
+                    or dotted.endswith(".QLExpressRunStrategy.setForbidInvokeSecurityRiskMethods")):
+                if node.args and isinstance(node.args[0], jp.Literal) and node.args[0].value is True:
+                    env.qlexpress_safe = True
+                return EMPTY
 
             # Fastjson: JSON.parseObject / JSON.parse
             if dotted in ("JSON.parseObject", "JSON.parse") and arg_avs:
@@ -1239,7 +1260,15 @@ class _JavaMethodInterpreter(object):
 
             # XStream: xstream.fromXML(x)
             if mname in ("allowTypes", "allowTypesByWildcard", "addPermission") and recv_name:
-                env.xstream_safe_vars.add(recv_name)
+                # AnyTypePermission.ANY explicitly allows all classes (vulnerable across all XStream versions!)
+                is_any_perm = False
+                if mname == "addPermission" and node.args:
+                    a0 = node.args[0]
+                    a0_str = (_dotted(a0) or "") + (a0.type_name if isinstance(a0, jp.NewExpr) else "")
+                    if "AnyTypePermission" in a0_str:
+                        is_any_perm = True
+                if not is_any_perm:
+                    env.xstream_safe_vars.add(recv_name)
                 return EMPTY
             if mname == "fromXML" and arg_avs:
                 pos_err = "XStream type allowlist configured." if (recv_name in env.xstream_safe_vars) else None
@@ -1335,6 +1364,12 @@ class _JavaMethodInterpreter(object):
                 return EMPTY
             if mname == "evaluate" and arg_avs and (recv_type == "GroovyShell" or (recv_name and "groovy" in recv_name.lower())):
                 self._emit_sink("JAVA-CODEI", node, "GroovyShell.evaluate", arg_avs[0], reachable=reachable)
+                return EMPTY
+            # Alibaba QLExpress: runner.execute(express, context, ...)
+            if mname == "execute" and arg_avs and recv_type == "ExpressRunner":
+                pos_err = "QLExpressRunStrategy forbids invoking security-risk methods." if env.qlexpress_safe else None
+                self._emit_sink("JAVA-CODEI", node, "ExpressRunner.execute (QLExpress)", arg_avs[0],
+                                reachable=reachable, position_error=pos_err)
                 return EMPTY
             if mname == "parseExpression" and arg_avs:
                 return arg_avs[0].step(_step(self.fp, node, "SpEL parseExpression(...)"))

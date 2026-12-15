@@ -978,6 +978,77 @@ class TestPrecisaEngine(unittest.TestCase):
             nr_cats = {x["category"] for x in res["needs_review"]}
             self.assertIn("PRE_AUTH_WHITELIST_ENDPOINT", nr_cats)
 
+    def test_java_fqn_files_scanner_xstream_qlexpress_jdbc_and_anti_hallucination(self):
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "RealWorldJavaSinks.java")
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.web.bind.annotation.*;\n"
+                    "import javax.servlet.http.*;\n"
+                    "import java.sql.DriverManager;\n"
+                    "import java.util.Scanner;\n"
+                    "@RestController\n"
+                    "public class RealWorldJavaSinks {\n"
+                    "    private static String readBody(HttpServletRequest req) throws Exception {\n"
+                    "        Scanner s = new Scanner(req.getInputStream()).useDelimiter(\"\\\\A\");\n"
+                    "        return s.hasNext() ? s.next() : \"\";\n"
+                    "    }\n"
+                    "    @PostMapping(\"/nio\")\n"
+                    "    public void nio(HttpServletRequest req) throws Exception {\n"
+                    "        String fn = req.getParameter(\"f\");\n"
+                    "        java.nio.file.Path p = java.nio.file.Paths.get(\"/tmp/\" + fn);\n"
+                    "        java.nio.file.Files.newInputStream(p);\n"
+                    "    }\n"
+                    "    @PostMapping(\"/xstream\")\n"
+                    "    public void xs(HttpServletRequest req) throws Exception {\n"
+                    "        XStream x = new XStream();\n"
+                    "        x.addPermission(AnyTypePermission.ANY);\n"
+                    "        x.fromXML(readBody(req));\n"
+                    "    }\n"
+                    "    @PostMapping(\"/ql/vuln\")\n"
+                    "    public void qlVuln(HttpServletRequest req) throws Exception {\n"
+                    "        ExpressRunner runner = new ExpressRunner();\n"
+                    "        runner.execute(readBody(req), null, null, true, false);\n"
+                    "    }\n"
+                    "    @PostMapping(\"/ql/sec\")\n"
+                    "    public void qlSec(HttpServletRequest req) throws Exception {\n"
+                    "        ExpressRunner runner = new ExpressRunner();\n"
+                    "        QLExpressRunStrategy.setForbidInvokeSecurityRiskMethods(true);\n"
+                    "        runner.execute(readBody(req), null, null, true, false);\n"
+                    "    }\n"
+                    "    @PostMapping(\"/jdbc\")\n"
+                    "    public void jdbc(@RequestParam String url) throws Exception {\n"
+                    "        DriverManager.getConnection(url);\n"
+                    "    }\n"
+                    "}\n"
+                )
+            res = ProjectAnalyzer(languages=["java"]).scan_path(fp)
+            hits = sorted((x.rule_id, x.sink_name) for x in res["findings"])
+            self.assertEqual(hits, [
+                ("JAVA-CODEI", "ExpressRunner.execute (QLExpress)"),
+                ("JAVA-DESER", "DriverManager.getConnection"),
+                ("JAVA-DESER", "XStream.fromXML"),
+                ("JAVA-PATH", "Files.newInputStream"),
+            ])
+
+            # Anti-hallucination guard downgrades LLM confirmation citing nonexistent file/line
+            def fake_hallucinating_llm(payload):
+                sys_p = payload["messages"][0]["content"]
+                if "Deep Explorer" in sys_p:
+                    body = {"candidates": [{
+                        "id": "E1", "title": "Hallucinated Bug", "cwe": "CWE-639",
+                        "severity": "high", "file": "NonExistentCtrl.java", "line": 999,
+                    }]}
+                else:
+                    body = {"verdict": "confirmed", "adjusted_severity": "critical", "reason": "hallucinated"}
+                return {"content": json.dumps(body)}
+
+            da = DeepAuditor(model="mock", max_explorer_steps=1, max_reviewer_steps=1, transport=fake_hallucinating_llm)
+            rep = da.run_deep_audit(td, {"findings": [], "suppressed": [], "attack_surface": []})
+            self.assertEqual(len(rep["confirmed"]), 0)
+            self.assertEqual(len(rep["inconclusive"]), 1)
+            self.assertIn("does not exist", rep["inconclusive"][0]["hallucination_guard"])
+
 
 if __name__ == "__main__":
     unittest.main()

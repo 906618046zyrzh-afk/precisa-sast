@@ -97,11 +97,11 @@ flowchart TD
 
 | Repository / Benchmark | Scale | Parse Errors | Time | Result |
 |---|---|---:|---:|---|
-| **OWASP BenchmarkJava** (v1.2 full `src/main/java`, 4 covered categories: `cmdi`, `xss`, `pathtraver`, `sqli`) | **2,766 Java files** (1,478 scored cases) | **0** | 32.26 s | **0.00% FPR (0 False Positives)** · **99.4% TPR** · **99.4% Youden** (`cmdi` 100.0%, `xss` 100.0%, `sqli` 100.0%, `pathtraver` 96.2%) |
-| **JoyChou93/java-sec-code** (Spring Boot + MyBatis) | **80 files** | **0** | < 0.25 s | **40 proven findings** (incl. `${}` MyBatis SQLi + `JAVA-AUTH` CORS/security, 0 FP on `#{}`) + **30 compound attack chains** + 133 endpoints |
+| **OWASP BenchmarkJava** (v1.2 full `src/main/java`, 4 covered categories: `cmdi`, `xss`, `pathtraver`, `sqli`) | **2,766 Java files** (1,478 scored cases) | **0** | 33.41 s | **0.00% FPR (0 False Positives)** · **100.0% TPR (777/777)** · **100.0% Youden** (`cmdi` 100%, `xss` 100%, `pathtraver` 100%, `sqli` 100%) |
+| **JoyChou93/java-sec-code** (Spring Boot + MyBatis) | **80 files** | **0** | < 0.25 s | **51 proven findings** across 9 categories (incl. `${}` MyBatis SQLi, 8/8 XXE with 0 FP on `/sec`, XStream, QLExpress, JDBC Attack, CORS/Auth) + **post-auth exposure tagging** |
 | **Spring PetClinic** (Healthy Spring Boot app) | **50 files** | **0** | < 0.1 s | **0 False Positives** + 0 false chains + 17 endpoints mapped |
 | **Python 3.9 Standard Library** | **498 modules** | **0** | 5.00 s | **0 False Positives**, rediscovered **CVE-2015-20107** (`mailcap.py:275`) |
-| **Precisa Self-Scan & Test Suite** | **38 files** | **0** | < 0.2 s | **0 False Positives**, **20/20** unit & integration tests passing |
+| **Precisa Self-Scan & Test Suite** | **38 files** | **0** | < 0.2 s | **0 False Positives**, **21/21** unit & integration tests passing |
 
 ---
 

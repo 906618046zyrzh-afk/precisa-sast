@@ -97,11 +97,11 @@ flowchart TD
 
 | 评测仓库 / 权威基准 | 规模 | 解析错误 | 耗时 | 实测表现 |
 |---|---|---:|---:|---|
-| **OWASP BenchmarkJava** (v1.2 完整 `src/main/java`，`cmdi`/`xss`/`pathtraver`/`sqli`) | **2,766 个 Java 文件**（1,478 评测用例） | **0** | 32.26 s | **0.00% 误报率（0 误报）** · **99.4% TPR** · **99.4% Youden**（`cmdi` 100.0%, `xss` 100.0%, `sqli` 100.0%, `pathtraver` 96.2%） |
-| **JoyChou93/java-sec-code**（Spring Boot + MyBatis） | **80 文件** | **0** | < 0.25 s | **检出 40 个真漏洞**（MyBatis `${}` 全中、`#{}` 零误报 + 3 个 `JAVA-AUTH` CORS/安全配置）+ **30 条复合攻击链** + 133 个 HTTP 端点 |
+| **OWASP BenchmarkJava** (v1.2 完整 `src/main/java`，`cmdi`/`xss`/`pathtraver`/`sqli`) | **2,766 个 Java 文件**（1,478 评测用例） | **0** | 33.41 s | **0.00% 误报率（0 误报）** · **100.0% TPR（777/777）** · **100.0% Youden**（`cmdi` / `xss` / `pathtraver` / `sqli` 全部 100%） |
+| **JoyChou93/java-sec-code**（Spring Boot + MyBatis） | **80 文件** | **0** | < 0.25 s | **检出 51 个真漏洞**（覆盖 9 大类：MyBatis `${}`、8/8 XXE 且 `/sec` 0 误报、XStream、QLExpress、JDBC Attack、CORS/Auth）+ 自动识别全局前后台暴露面 |
 | **Spring PetClinic**（健康 Spring Boot 标杆） | **50 文件** | **0** | < 0.1 s | **0 误报** + 0 条误报利用链 + 17 个端点测绘 |
 | **Python 3.9 标准库核心模块** | **498 文件** | **0** | 5.00 s | **0 误报**，自动跨 3 层复现 **CVE-2015-20107**（`mailcap.py:275`） |
-| **Precisa 自身源码与测试集** | **38 文件** | **0** | < 0.2 s | **0 误报**，**20/20 单元测试全部通过** |
+| **Precisa 自身源码与测试集** | **38 文件** | **0** | < 0.2 s | **0 误报**，**21/21 单元测试全部通过** |
 
 ---
 
