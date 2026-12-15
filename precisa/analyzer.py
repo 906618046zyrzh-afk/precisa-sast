@@ -12,6 +12,10 @@ import re
 from collections import namedtuple
 
 from precisa.custom_rules import CustomRulesRegistry
+from precisa.languages import (
+    collect_source_files,
+    get_language_backend,
+)
 from precisa.proof import SQL_KEYWORD_RE, verify_candidate
 from precisa.rules import (
     ARG_METHODS,
@@ -230,10 +234,11 @@ def _module_name_for(filepath, root_dir):
 
 
 class ProjectAnalyzer(object):
-    def __init__(self, audit=False, custom_rules=None, max_fixpoint_iters=5):
+    def __init__(self, audit=False, custom_rules=None, max_fixpoint_iters=5, languages=None):
         self.audit = audit
         self.custom = custom_rules or CustomRulesRegistry()
         self.max_iters = max_fixpoint_iters
+        self.languages = languages
         self.modules = {}           # mod_name -> ModuleInfo
         self.short_mod_map = {}     # leaf_mod_name -> mod_name
         self.functions = {}         # (mod_name, qualname) -> FuncInfo
@@ -335,8 +340,10 @@ class ProjectAnalyzer(object):
 
     # ------------------------------------------------------------------ scan entry
     def scan_path(self, target_path):
-        files, root_dir = collect_python_files(target_path)
-        self.index_files(files, root_dir)
+        files_by_lang, root_dir = collect_source_files(target_path, languages=self.languages)
+        py_files = files_by_lang.get("python", [])
+        if py_files:
+            self.index_files(py_files, root_dir)
 
         # Pre-populate simple module-level constants (e.g. BASE_DIR = "/data/", SQL = "SELECT ...")
         for mi in self.modules.values():
@@ -391,6 +398,30 @@ class ProjectAnalyzer(object):
                 for af in scan_ast_secrets(mi.tree, mi.filepath):
                     all_findings.setdefault(af.key(), af)
 
+        files_scanned = len(self.modules)
+        files_by_language = {"python": len(self.modules)} if self.modules else {}
+        all_parse_errors = list(self.parse_errors)
+
+        # Dispatch additional registered languages (Java, JavaScript/TypeScript, etc.)
+        for lang, lang_files in files_by_lang.items():
+            if lang == "python" or not lang_files:
+                continue
+            backend = get_language_backend(lang)
+            if backend is None:
+                continue
+            lres = backend.analyze_files(
+                lang_files, root_dir, audit=self.audit, custom_rules=self.custom
+            )
+            lcount = lres.get("files_scanned", len(lang_files))
+            files_scanned += lcount
+            if lcount:
+                files_by_language[lang] = lcount
+            all_parse_errors.extend(lres.get("parse_errors", []))
+            for f in lres.get("findings", []):
+                all_findings.setdefault(f.key(), f)
+            for s in lres.get("suppressed", []):
+                all_suppressed.setdefault(s.key(), s)
+
         findings_list = sorted(all_findings.values(), key=lambda x: (x.file, x.line, x.col, x.rule_id))
         # Deduplicate suppressed entries if a real finding exists at the exact same rule/file/line
         finding_locs = {(f.rule_id, f.file, f.line) for f in findings_list}
@@ -399,8 +430,9 @@ class ProjectAnalyzer(object):
             if (s.rule_id, s.file, s.line) not in finding_locs
         ]
         return {
-            "files_scanned": len(self.modules),
-            "parse_errors": self.parse_errors,
+            "files_scanned": files_scanned,
+            "files_by_language": files_by_language,
+            "parse_errors": all_parse_errors,
             "findings": findings_list,
             "suppressed": suppressed_list,
         }

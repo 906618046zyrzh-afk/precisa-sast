@@ -1,0 +1,182 @@
+[
+  {
+    "file": "java_cases/tp_01_sqli_concat.java",
+    "rule": "JAVA-SQLI",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tp_02_sqli_stringbuilder_interproc.java",
+    "rule": "JAVA-SQLI",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_01_sqli_prepared_stmt.java",
+    "rule": "JAVA-SQLI",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tn_02_sqli_int_param.java",
+    "rule": "JAVA-SQLI",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_03_cmdi_runtime_exec.java",
+    "rule": "JAVA-CMDI",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tp_04_cmdi_processbuilder_shell.java",
+    "rule": "JAVA-CMDI",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_03_cmdi_processbuilder_args.java",
+    "rule": "JAVA-CMDI",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tn_04_cmdi_allowlist_guard.java",
+    "rule": "JAVA-CMDI",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_05_codei_spel.java",
+    "rule": "JAVA-CODEI",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tp_06_codei_scriptengine.java",
+    "rule": "JAVA-CODEI",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_05_codei_spel_simple_ctx.java",
+    "rule": "JAVA-CODEI",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tn_06_codei_dead_branch.java",
+    "rule": "JAVA-CODEI",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_07_deser_objectinputstream.java",
+    "rule": "JAVA-DESER",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tp_08_deser_snakeyaml.java",
+    "rule": "JAVA-DESER",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_07_deser_snakeyaml_safe.java",
+    "rule": "JAVA-DESER",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tn_08_deser_jackson_default.java",
+    "rule": "JAVA-DESER",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_09_path_files_read.java",
+    "rule": "JAVA-PATH",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tp_10_path_fileinputstream.java",
+    "rule": "JAVA-PATH",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_09_path_canonical_guard.java",
+    "rule": "JAVA-PATH",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tn_10_path_filenameutils.java",
+    "rule": "JAVA-PATH",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_11_ssrf_url_open.java",
+    "rule": "JAVA-SSRF",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tp_12_ssrf_resttemplate.java",
+    "rule": "JAVA-SSRF",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_11_ssrf_fixed_host.java",
+    "rule": "JAVA-SSRF",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tn_12_ssrf_allowlist.java",
+    "rule": "JAVA-SSRF",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_13_ssti_velocity.java",
+    "rule": "JAVA-SSTI",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tp_14_ssti_freemarker.java",
+    "rule": "JAVA-SSTI",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_13_ssti_constant_tpl.java",
+    "rule": "JAVA-SSTI",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tn_14_ssti_regex_guard.java",
+    "rule": "JAVA-SSTI",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_15_xss_servlet_writer.java",
+    "rule": "JAVA-XSS",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tp_16_xss_spring_html.java",
+    "rule": "JAVA-XSS",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_15_xss_htmlutils.java",
+    "rule": "JAVA-XSS",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tn_16_xss_plain_content_type.java",
+    "rule": "JAVA-XSS",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_17_xxe_docbuilder.java",
+    "rule": "JAVA-XXE",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tp_18_xxe_saxparser.java",
+    "rule": "JAVA-XXE",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_17_xxe_disallow_doctype.java",
+    "rule": "JAVA-XXE",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tn_18_xxe_xmlinputfactory_safe.java",
+    "rule": "JAVA-XXE",
+    "expected": false
+  }
+]

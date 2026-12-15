@@ -20,6 +20,7 @@ from collections import namedtuple
 Step = namedtuple("Step", "file line col msg")
 
 ALL = "ALL"            # cleansed for every vulnerability class
+SSRF_RULES = {"PY-SSRF", "JAVA-SSRF", "JS-SSRF"}
 MAX_TRACE = 48
 MAX_FLOWS = 24
 MAX_FRAGS = 24
@@ -175,7 +176,7 @@ def concat(parts):
         pf = p.flows
         if pf and HOST_FIXED_RE.match(acc):
             text = "URL host fixed by constant prefix %r" % acc[:60]
-            pf = tuple(f.cleanse(("PY-SSRF",), text, "position") for f in pf)
+            pf = tuple(f.cleanse(SSRF_RULES, text, "position") for f in pf)
         if not frozen:
             if p.prefix:
                 acc += p.prefix

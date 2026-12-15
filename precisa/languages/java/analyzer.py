@@ -1,0 +1,1318 @@
+"""Intra- and inter-procedural taint & 5-stage Zero-FP Proof analyzer for Java."""
+import os
+import re
+from collections import namedtuple
+
+from precisa.languages.java import parser as jp
+from precisa.languages.java.rules import (
+    FILE_CTOR_TYPES,
+    HTTP_CLIENT_METHODS,
+    HTTP_CLIENT_TYPES,
+    JAVA_ARG_PROPAGATORS,
+    JAVA_RECEIVER_PROPAGATORS,
+    JAVA_SAFE_NEW_TYPES,
+    JAVA_SAFE_TYPES,
+    JAVA_SANITIZERS,
+    JAVA_SHELLS,
+    JAVA_TERMINATORS,
+    JAVA_TYPE_CAST_CALLS,
+    LOCAL_SOURCE_CALLS,
+    NIO_FILES_SINKS,
+    REQUEST_SOURCE_METHODS,
+    SQL_RECEIVER_NAMES,
+    SQL_TYPES,
+    WEB_CLASS_ANNOTATIONS,
+    WEB_PARAM_ANNOTATIONS,
+    WEB_REQUEST_TYPES,
+    WEB_RESPONSE_TYPES,
+    WEB_ROUTE_ANNOTATIONS,
+    XXE_FACTORY_TYPES,
+    XXE_SAFE_CONST_NAMES,
+    XXE_SAFE_FEATURES,
+)
+from precisa.proof import verify_candidate
+from precisa.secrets import scan_text_secrets
+from precisa.taint import ALL, EMPTY, HOST_FIXED_RE, SSRF_RULES, AV, Flow, Step, concat, const_av, join, merge_flows
+
+JavaParamSink = namedtuple("JavaParamSink", "param_idx param_flow rule_id file line col sink_name")
+PRINTF_SPEC_RE = re.compile(r"%[-+# 0,(]*(?:\d+)?(?:\.\d+)?([bBhHsScCdoxXeEfgGaAtT%n])")
+
+
+class JavaFunctionSummary(object):
+    def __init__(self, ret_av=EMPTY, param_sinks=()):
+        self.ret_av = ret_av
+        self.param_sinks = tuple(param_sinks)
+
+    def signature(self):
+        ps_sig = frozenset((ps.param_idx, ps.rule_id, ps.line, ps.param_flow.cleansed) for ps in self.param_sinks)
+        return (self.ret_av.signature(), ps_sig)
+
+
+class JavaEnv(object):
+    """Path-sensitive abstract environment for Java methods."""
+
+    def __init__(self, vars_map=None, var_types=None, request_vars=None, response_vars=None,
+                 writer_vars=None, xxe_safe_vars=None, yaml_safe_vars=None,
+                 default_typing_vars=None, xstream_safe_vars=None, spel_safe_ctx_vars=None,
+                 pb_cmds=None, response_plain=False, reachable=True):
+        self.vars = dict(vars_map or {})
+        self.var_types = dict(var_types or {})
+        self.request_vars = set(request_vars or ())
+        self.response_vars = set(response_vars or ())
+        self.writer_vars = set(writer_vars or ())
+        self.xxe_safe_vars = set(xxe_safe_vars or ())
+        self.yaml_safe_vars = set(yaml_safe_vars or ())
+        self.default_typing_vars = set(default_typing_vars or ())
+        self.xstream_safe_vars = set(xstream_safe_vars or ())
+        self.spel_safe_ctx_vars = set(spel_safe_ctx_vars or ())
+        self.pb_cmds = {k: list(v) for k, v in (pb_cmds or {}).items()}
+        self.response_plain = response_plain
+        self.reachable = reachable
+
+    def clone(self):
+        return JavaEnv(
+            self.vars, self.var_types, self.request_vars, self.response_vars,
+            self.writer_vars, self.xxe_safe_vars, self.yaml_safe_vars,
+            self.default_typing_vars, self.xstream_safe_vars, self.spel_safe_ctx_vars,
+            self.pb_cmds, self.response_plain, self.reachable,
+        )
+
+    def get(self, name, fallback=None):
+        if name in self.vars:
+            return self.vars[name]
+        if fallback is not None and name in fallback:
+            return fallback[name]
+        return EMPTY
+
+    def set(self, name, av):
+        if self.reachable:
+            self.vars[name] = av
+
+    def apply_refinements(self, refinements):
+        if not self.reachable or not refinements:
+            return self
+        for var, items in refinements.items():
+            cur = self.vars.get(var)
+            if cur is not None and cur.tainted:
+                for cats, reason_text in items:
+                    cur = cur.cleanse(cats, reason_text, "guard")
+                self.vars[var] = cur
+        return self
+
+    @staticmethod
+    def join_envs(e1, e2):
+        if not e1.reachable and not e2.reachable:
+            out = e1.clone()
+            out.reachable = False
+            return out
+        if not e1.reachable:
+            return e2.clone()
+        if not e2.reachable:
+            return e1.clone()
+        keys = set(e1.vars) | set(e2.vars)
+        merged_vars = {k: join([e1.vars.get(k, EMPTY), e2.vars.get(k, EMPTY)]) for k in keys}
+        merged_types = dict(e1.var_types)
+        merged_types.update(e2.var_types)
+        merged_pb = dict(e1.pb_cmds)
+        merged_pb.update(e2.pb_cmds)
+        return JavaEnv(
+            merged_vars,
+            merged_types,
+            e1.request_vars | e2.request_vars,
+            e1.response_vars | e2.response_vars,
+            e1.writer_vars | e2.writer_vars,
+            e1.xxe_safe_vars & e2.xxe_safe_vars,
+            e1.yaml_safe_vars & e2.yaml_safe_vars,
+            e1.default_typing_vars | e2.default_typing_vars,
+            e1.xstream_safe_vars & e2.xstream_safe_vars,
+            e1.spel_safe_ctx_vars & e2.spel_safe_ctx_vars,
+            merged_pb,
+            e1.response_plain and e2.response_plain,
+            True,
+        )
+
+
+class JavaFileInfo(object):
+    def __init__(self, filepath, unit, src):
+        self.filepath = filepath
+        self.unit = unit
+        self.src = src
+        self.package = unit.package or ""
+        self.imports = {}  # short_name -> full_qn
+        for qn, _is_static, is_wild in unit.imports:
+            if not is_wild and "." in qn:
+                self.imports[qn.rsplit(".", 1)[1]] = qn
+        self.classes = {}  # class_name -> JavaClassInfo
+
+
+class JavaClassInfo(object):
+    def __init__(self, file_info, decl, qualname):
+        self.file_info = file_info
+        self.decl = decl
+        self.qualname = qualname
+        self.name = decl.name
+        self.field_types = {}  # field_name -> simple_type_name
+        self.field_env = {}    # field_name -> AV (for constants)
+        self.methods = {}      # method_name -> list[JavaMethodInfo]
+        self.is_web_class = any(
+            _simple_name(a.name) in WEB_CLASS_ANNOTATIONS for a in decl.annotations
+        )
+
+
+class JavaMethodInfo(object):
+    def __init__(self, class_info, decl):
+        self.cls = class_info
+        self.file_info = class_info.file_info
+        self.decl = decl
+        self.name = decl.name
+        self.arity = len(decl.params)
+
+    @property
+    def key(self):
+        return (self.file_info.filepath, self.cls.qualname, self.name, self.arity)
+
+
+def _simple_name(name):
+    if not name:
+        return ""
+    base = name.split("<", 1)[0].rstrip("[]")
+    return base.rsplit(".", 1)[-1] if "." in base else base
+
+
+def _dotted(node):
+    if isinstance(node, jp.Ident):
+        return node.name
+    if isinstance(node, jp.MemberAccess):
+        b = _dotted(node.obj)
+        return "%s.%s" % (b, node.attr) if b else None
+    return None
+
+
+def _step(filepath, node, msg):
+    return Step(filepath, getattr(node, "line", 1), getattr(node, "col", 1), msg)
+
+
+def _instantiate_flow(param_flow, caller_flow, call_step, fixed_host_prefix=None):
+    trace = caller_flow.trace + (call_step,) + param_flow.trace
+    if len(trace) > 48:
+        trace = trace[:24] + trace[-24:]
+    cleansed = caller_flow.cleansed | param_flow.cleansed
+    reasons = caller_flow.reasons + param_flow.reasons
+    out = Flow(caller_flow.kind, caller_flow.origin, trace, cleansed, reasons)
+    if fixed_host_prefix and HOST_FIXED_RE.match(fixed_host_prefix):
+        out = out.cleanse(SSRF_RULES, "URL host fixed by callee prefix %r" % fixed_host_prefix[:50], "position")
+    return out
+
+
+def _instantiate_av(ret_av, arg_avs, call_step):
+    if not ret_av.flows:
+        return ret_av
+    new_flows = []
+    for f in ret_av.flows:
+        if f.kind == "param" and isinstance(f.origin, int):
+            if 0 <= f.origin < len(arg_avs):
+                for cf in arg_avs[f.origin].flows:
+                    new_flows.append(_instantiate_flow(f, cf, call_step, fixed_host_prefix=ret_av.prefix))
+        else:
+            new_flows.append(f.extend(call_step))
+    if not new_flows:
+        return AV((), ret_av.frags, ret_av.prefix, None)
+    return AV(merge_flows([new_flows]), ret_av.frags, ret_av.prefix, None)
+
+
+class JavaProjectAnalyzer(object):
+    def __init__(self, audit=False, custom_rules=None, max_fixpoint_iters=5):
+        self.audit = audit
+        self.custom = custom_rules
+        self.max_iters = max_fixpoint_iters
+        self.files = []
+        self.classes_by_name = {}  # simple class name -> list[JavaClassInfo]
+        self.methods = {}          # key -> JavaMethodInfo
+        self.summaries = {}        # key -> JavaFunctionSummary
+        self.parse_errors = []
+
+    def index_files(self, files):
+        for fp in files:
+            try:
+                with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                    src = f.read()
+                unit = jp.parse_java(src, filepath=fp)
+            except Exception as e:
+                self.parse_errors.append((fp, str(e)))
+                continue
+            fi = JavaFileInfo(fp, unit, src)
+            self.files.append(fi)
+            for cls_decl in unit.classes:
+                self._index_class(fi, cls_decl, cls_decl.name)
+
+    def _index_class(self, fi, decl, qualname):
+        ci = JavaClassInfo(fi, decl, qualname)
+        fi.classes[qualname] = ci
+        self.classes_by_name.setdefault(decl.name, []).append(ci)
+        for fld in decl.fields:
+            ci.field_types[fld.name] = _simple_name(fld.type_name)
+        for m in decl.methods:
+            if m.body is None:
+                continue
+            mi = JavaMethodInfo(ci, m)
+            ci.methods.setdefault(m.name, []).append(mi)
+            self.methods[mi.key] = mi
+        for inner in decl.inner_classes:
+            self._index_class(fi, inner, "%s.%s" % (qualname, inner.name))
+
+    def resolve_callee(self, cur_cls, callee_node, env, arg_count):
+        # 1) Direct call: helper(...)
+        if isinstance(callee_node, jp.Ident):
+            return self._pick_method(cur_cls, callee_node.name, arg_count)
+        # 2) Member call: this.helper(...) / ClassName.helper(...) / serviceField.helper(...)
+        if isinstance(callee_node, jp.MemberAccess):
+            mname = callee_node.attr
+            obj = callee_node.obj
+            if isinstance(obj, jp.Ident):
+                if obj.name in ("this", "super"):
+                    return self._pick_method(cur_cls, mname, arg_count)
+                # Static call on class name
+                if obj.name in self.classes_by_name:
+                    for c in self.classes_by_name[obj.name]:
+                        found = self._pick_method(c, mname, arg_count)
+                        if found:
+                            return found
+                # Instance call on typed local var or injected field
+                tname = env.var_types.get(obj.name) or cur_cls.field_types.get(obj.name)
+                if tname and tname in self.classes_by_name:
+                    for c in self.classes_by_name[tname]:
+                        found = self._pick_method(c, mname, arg_count)
+                        if found:
+                            return found
+            elif isinstance(obj, jp.NewExpr):
+                tname = _simple_name(obj.type_name)
+                if tname in self.classes_by_name:
+                    for c in self.classes_by_name[tname]:
+                        found = self._pick_method(c, mname, arg_count)
+                        if found:
+                            return found
+        return None
+
+    def _pick_method(self, cls_info, mname, arg_count):
+        cands = cls_info.methods.get(mname)
+        if not cands:
+            return None
+        for c in cands:
+            if c.arity == arg_count:
+                return c
+        return cands[0]
+
+    def analyze_files(self, files, root_dir):
+        self.index_files(files)
+
+        # Pre-populate class field constants
+        for fi in self.files:
+            for ci in fi.classes.values():
+                interp = _JavaMethodInterpreter(self, ci, method_info=None, collect_findings=False)
+                env = JavaEnv(var_types=ci.field_types)
+                for fld in ci.decl.fields:
+                    if fld.init is not None:
+                        av = interp.eval_expr(fld.init, env)
+                        env.set(fld.name, av)
+                ci.field_env = dict(env.vars)
+
+        # Fixpoint inter-procedural summary computation
+        for _it in range(self.max_iters):
+            changed = False
+            for key, mi in self.methods.items():
+                summary = self._summarize_method(mi)
+                old = self.summaries.get(key)
+                if old is None or old.signature() != summary.signature():
+                    self.summaries[key] = summary
+                    changed = True
+            if not changed:
+                break
+
+        # Final verification pass
+        all_findings = {}
+        all_suppressed = {}
+        for fi in self.files:
+            for ci in fi.classes.values():
+                for mlist in ci.methods.values():
+                    for mi in mlist:
+                        interp = _JavaMethodInterpreter(self, ci, method_info=mi, collect_findings=True)
+                        init_env = self._initial_method_env(mi, symbolic_params=False)
+                        interp.exec_block(mi.decl.body, init_env)
+                        for f in interp.findings:
+                            all_findings.setdefault(f.key(), f)
+                        for s in interp.suppressed:
+                            all_suppressed.setdefault(s.key(), s)
+            if self.audit:
+                for af in scan_text_secrets(fi.src, fi.filepath, rule_id="JAVA-SECRET"):
+                    all_findings.setdefault(af.key(), af)
+
+        findings_list = sorted(all_findings.values(), key=lambda x: (x.file, x.line, x.col, x.rule_id))
+        finding_locs = {(f.rule_id, f.file, f.line) for f in findings_list}
+        suppressed_list = [
+            s for s in sorted(all_suppressed.values(), key=lambda x: (x.file, x.line, x.col, x.rule_id))
+            if (s.rule_id, s.file, s.line) not in finding_locs
+        ]
+        return {
+            "files_scanned": len(self.files),
+            "parse_errors": self.parse_errors,
+            "findings": findings_list,
+            "suppressed": suppressed_list,
+        }
+
+    def _is_web_endpoint(self, mi):
+        for ann in mi.decl.annotations:
+            if _simple_name(ann.name) in WEB_ROUTE_ANNOTATIONS:
+                return True
+        if mi.decl.name in ("doGet", "doPost", "doPut", "doDelete", "service"):
+            return True
+        return False
+
+    def _produces_html(self, mi):
+        for ann in mi.decl.annotations:
+            if _simple_name(ann.name) in WEB_ROUTE_ANNOTATIONS:
+                prod = ann.kwargs.get("produces")
+                if isinstance(prod, jp.Literal) and isinstance(prod.value, str) and "html" in prod.value.lower():
+                    return True
+                if isinstance(prod, jp.MemberAccess) and "HTML" in prod.attr.upper():
+                    return True
+        return False
+
+    def _initial_method_env(self, mi, symbolic_params=True):
+        ci = mi.cls
+        env = JavaEnv(vars_map=ci.field_env, var_types=ci.field_types)
+        is_route = self._is_web_endpoint(mi)
+        is_main = (mi.name == "main" and "static" in mi.decl.modifiers and len(mi.decl.params) == 1)
+
+        for idx, p in enumerate(mi.decl.params):
+            stype = _simple_name(p.type_name)
+            env.var_types[p.name] = stype
+
+            if stype in WEB_REQUEST_TYPES:
+                env.request_vars.add(p.name)
+                continue
+            if stype in WEB_RESPONSE_TYPES:
+                env.response_vars.add(p.name)
+                continue
+
+            has_web_ann = any(_simple_name(a.name) in WEB_PARAM_ANNOTATIONS for a in p.annotations)
+
+            if not symbolic_params:
+                if is_main:
+                    step = _step(mi.file_info.filepath, p, "CLI args parameter `%s`" % p.name)
+                    env.set(p.name, AV((Flow("local", "main(String[] %s)" % p.name, (step,)),)))
+                    continue
+                if has_web_ann or (is_route and stype not in ("Model", "ModelMap", "HttpSession", "Principal", "Authentication", "BindingResult", "Errors", "RedirectAttributes")):
+                    if stype in JAVA_SAFE_TYPES:
+                        step = _step(mi.file_info.filepath, p, "typed HTTP parameter `%s %s`" % (stype, p.name))
+                        f = Flow("remote", "HTTP parameter `%s`" % p.name, (step,)).cleanse(
+                            (ALL,), "Java static safe primitive/value type (%s)" % stype, "type"
+                        )
+                        env.set(p.name, AV((f,)))
+                    else:
+                        step = _step(mi.file_info.filepath, p, "HTTP parameter `%s`" % p.name)
+                        env.set(p.name, AV((Flow("remote", "HTTP parameter `%s`" % p.name, (step,)),)))
+                    continue
+            else:
+                step = _step(mi.file_info.filepath, p, "parameter `%s`" % p.name)
+                f = Flow("param", idx, (step,))
+                if stype in JAVA_SAFE_TYPES:
+                    f = f.cleanse((ALL,), "Java static safe primitive/value type (%s)" % stype, "type")
+                env.set(p.name, AV((f,)))
+        return env
+
+    def _summarize_method(self, mi):
+        interp = _JavaMethodInterpreter(self, mi.cls, method_info=mi, collect_findings=False)
+        env = self._initial_method_env(mi, symbolic_params=True)
+        interp.exec_block(mi.decl.body, env)
+        ret_av = join(interp.returns) if interp.returns else EMPTY
+        return JavaFunctionSummary(ret_av=ret_av, param_sinks=interp.param_sinks)
+
+
+class _JavaMethodInterpreter(object):
+    def __init__(self, project, cls_info, method_info=None, collect_findings=False):
+        self.proj = project
+        self.cls = cls_info
+        self.mi = method_info
+        self.fp = cls_info.file_info.filepath
+        self.collect = collect_findings
+        self.returns = []
+        self.param_sinks = []
+        self.findings = []
+        self.suppressed = []
+
+    def exec_block(self, block, env):
+        if block is None:
+            return
+        for st in block.stmts:
+            self.exec_stmt(st, env)
+
+    def exec_stmt(self, stmt, env):
+        if stmt is None:
+            return
+        if not env.reachable:
+            if self.collect:
+                self._scan_dead_stmt(stmt, env)
+            return
+
+        if isinstance(stmt, jp.Block):
+            self.exec_block(stmt, env)
+
+        elif isinstance(stmt, jp.VarDecl):
+            stype = _simple_name(stmt.type_name)
+            env.var_types[stmt.name] = stype
+            av = self.eval_expr(stmt.init, env) if stmt.init is not None else EMPTY
+            if stype in JAVA_SAFE_TYPES and av.tainted:
+                av = av.cleanse((ALL,), "Java safe variable type `%s`" % stype, "type")
+            step = _step(self.fp, stmt, "assigned to `%s`" % stmt.name)
+            env.set(stmt.name, av.step(step))
+            self._track_special_var_init(stmt.name, stype, stmt.init, env)
+
+        elif isinstance(stmt, jp.ExprStmt):
+            self.eval_expr(stmt.expr, env)
+            if self._expr_terminates(stmt.expr):
+                env.reachable = False
+
+        elif isinstance(stmt, jp.ReturnStmt):
+            av = self.eval_expr(stmt.value, env) if stmt.value is not None else EMPTY
+            self.returns.append(av)
+            if self.collect and self.mi is not None and self.proj._produces_html(self.mi):
+                self._emit_sink("JAVA-XSS", stmt, "HTTP HTML response return", av, reachable=True)
+            env.reachable = False
+
+        elif isinstance(stmt, jp.ThrowStmt):
+            if stmt.value is not None:
+                self.eval_expr(stmt.value, env)
+            env.reachable = False
+
+        elif isinstance(stmt, (jp.BreakStmt, jp.ContinueStmt)):
+            env.reachable = False
+
+        elif isinstance(stmt, jp.IfStmt):
+            cbool = self._const_bool(stmt.test)
+            if cbool is False:
+                if self.collect:
+                    dead = env.clone()
+                    dead.reachable = False
+                    self.exec_block(stmt.then_body, dead)
+                if stmt.else_body is not None:
+                    self.exec_block(stmt.else_body, env)
+                return
+            if cbool is True:
+                self.exec_block(stmt.then_body, env)
+                if self.collect and stmt.else_body is not None:
+                    dead = env.clone()
+                    dead.reachable = False
+                    self.exec_block(stmt.else_body, dead)
+                return
+
+            self.eval_expr(stmt.test, env)
+            t_ref, f_ref = self._extract_guards(stmt.test, env)
+            t_env = env.clone().apply_refinements(t_ref)
+            f_env = env.clone().apply_refinements(f_ref)
+            self.exec_block(stmt.then_body, t_env)
+            if stmt.else_body is not None:
+                self.exec_block(stmt.else_body, f_env)
+            merged = JavaEnv.join_envs(t_env, f_env)
+            self._copy_env(env, merged)
+
+        elif isinstance(stmt, jp.ForEachStmt):
+            it_av = self.eval_expr(stmt.iterable, env)
+            b_env = env.clone()
+            stype = _simple_name(stmt.type_name)
+            b_env.var_types[stmt.var_name] = stype
+            v_av = it_av.without_const().step(_step(self.fp, stmt, "loop variable `%s`" % stmt.var_name))
+            if stype in JAVA_SAFE_TYPES and v_av.tainted:
+                v_av = v_av.cleanse((ALL,), "Java safe loop type `%s`" % stype, "type")
+            b_env.set(stmt.var_name, v_av)
+            self.exec_block(stmt.body, b_env)
+            b_env.reachable = True
+            self._copy_env(env, JavaEnv.join_envs(env, b_env))
+
+        elif isinstance(stmt, jp.ForStmt):
+            b_env = env.clone()
+            if stmt.init is not None:
+                if isinstance(stmt.init, jp.VarDecl):
+                    self.exec_stmt(stmt.init, b_env)
+                elif isinstance(stmt.init, list):
+                    for s in stmt.init:
+                        self.exec_stmt(s, b_env)
+                else:
+                    self.eval_expr(stmt.init, b_env)
+            if stmt.test is not None:
+                self.eval_expr(stmt.test, b_env)
+            self.exec_block(stmt.body, b_env)
+            b_env.reachable = True
+            self._copy_env(env, JavaEnv.join_envs(env, b_env))
+
+        elif isinstance(stmt, jp.WhileStmt):
+            cbool = self._const_bool(stmt.test)
+            if cbool is False:
+                if self.collect:
+                    dead = env.clone()
+                    dead.reachable = False
+                    self.exec_block(stmt.body, dead)
+                return
+            self.eval_expr(stmt.test, env)
+            t_ref, f_ref = self._extract_guards(stmt.test, env)
+            b_env = env.clone().apply_refinements(t_ref)
+            self.exec_block(stmt.body, b_env)
+            b_env.reachable = True
+            merged = JavaEnv.join_envs(env, b_env)
+            merged.apply_refinements(f_ref)
+            self._copy_env(env, merged)
+
+        elif isinstance(stmt, jp.TryStmt):
+            t_env = env.clone()
+            for res in stmt.resources:
+                self.exec_stmt(res, t_env)
+            self.exec_block(stmt.body, t_env)
+            c_envs = [t_env]
+            for cname, cblock in stmt.catches:
+                ce = env.clone()
+                ce.set(cname, EMPTY)
+                self.exec_block(cblock, ce)
+                c_envs.append(ce)
+            acc = c_envs[0]
+            for ce in c_envs[1:]:
+                acc = JavaEnv.join_envs(acc, ce)
+            if stmt.finally_body is not None:
+                f_env = acc.clone()
+                f_env.reachable = True
+                self.exec_block(stmt.finally_body, f_env)
+                if not f_env.reachable:
+                    acc.reachable = False
+                else:
+                    acc = JavaEnv.join_envs(acc, f_env)
+            self._copy_env(env, acc)
+
+        elif isinstance(stmt, jp.SwitchStmt):
+            self.eval_expr(stmt.expr, env)
+            if stmt.cases:
+                c_envs = []
+                for cb in stmt.cases:
+                    ce = env.clone()
+                    self.exec_block(cb, ce)
+                    ce.reachable = True
+                    c_envs.append(ce)
+                acc = c_envs[0]
+                for ce in c_envs[1:]:
+                    acc = JavaEnv.join_envs(acc, ce)
+                self._copy_env(env, acc)
+
+    def _copy_env(self, dst, src):
+        dst.vars = src.vars
+        dst.var_types = src.var_types
+        dst.request_vars = src.request_vars
+        dst.response_vars = src.response_vars
+        dst.writer_vars = src.writer_vars
+        dst.xxe_safe_vars = src.xxe_safe_vars
+        dst.yaml_safe_vars = src.yaml_safe_vars
+        dst.default_typing_vars = src.default_typing_vars
+        dst.xstream_safe_vars = src.xstream_safe_vars
+        dst.spel_safe_ctx_vars = src.spel_safe_ctx_vars
+        dst.pb_cmds = src.pb_cmds
+        dst.response_plain = src.response_plain
+        dst.reachable = src.reachable
+
+    def _track_special_var_init(self, var_name, stype, init_expr, env):
+        if init_expr is None:
+            return
+        # PrintWriter / ServletOutputStream from response.getWriter()
+        if isinstance(init_expr, jp.CallExpr) and isinstance(init_expr.callee, jp.MemberAccess):
+            m = init_expr.callee.attr
+            recv = init_expr.callee.obj
+            if m in ("getWriter", "getOutputStream") and isinstance(recv, jp.Ident) and recv.name in env.response_vars:
+                env.writer_vars.add(var_name)
+            # Propagate XXE safety from factory -> parser: db = dbf.newDocumentBuilder()
+            if m in ("newDocumentBuilder", "newSAXParser", "newTransformer", "createXMLStreamReader"):
+                if isinstance(recv, jp.Ident) and recv.name in env.xxe_safe_vars:
+                    env.xxe_safe_vars.add(var_name)
+            # Propagate SimpleEvaluationContext
+            if isinstance(recv, jp.Ident) and recv.name == "SimpleEvaluationContext":
+                env.spel_safe_ctx_vars.add(var_name)
+            if m == "forReadOnlyDataBinding" or m == "forReadWriteDataBinding":
+                env.spel_safe_ctx_vars.add(var_name)
+
+        if isinstance(init_expr, jp.NewExpr):
+            nt = _simple_name(init_expr.type_name)
+            env.var_types[var_name] = nt
+            if nt == "Yaml" and init_expr.args:
+                if self._has_safe_yaml_ctor(init_expr.args[0]):
+                    env.yaml_safe_vars.add(var_name)
+            if nt == "SimpleEvaluationContext":
+                env.spel_safe_ctx_vars.add(var_name)
+            if nt == "ProcessBuilder":
+                cmd_avs = self._extract_cmd_elements(init_expr.args, env)
+                env.pb_cmds[var_name] = cmd_avs
+
+        if stype == "SimpleEvaluationContext":
+            env.spel_safe_ctx_vars.add(var_name)
+
+    def _has_safe_yaml_ctor(self, node):
+        if isinstance(node, jp.NewExpr) and _simple_name(node.type_name) == "SafeConstructor":
+            return True
+        if isinstance(node, jp.Ident) and "safe" in node.name.lower():
+            return True
+        return False
+
+    def _scan_dead_stmt(self, stmt, env):
+        dead = env.clone()
+        dead.reachable = False
+        self._walk_dead(stmt, dead)
+
+    def _walk_dead(self, node, dead_env):
+        if node is None:
+            return
+        if isinstance(node, jp.CallExpr):
+            self._eval_call(node, dead_env, reachable=False)
+            return
+        if isinstance(node, jp.NewExpr):
+            self._eval_new(node, dead_env, reachable=False)
+            return
+        if isinstance(node, jp.Block):
+            for s in node.stmts:
+                self._walk_dead(s, dead_env)
+        elif isinstance(node, jp.ExprStmt):
+            self._walk_dead(node.expr, dead_env)
+        elif isinstance(node, jp.VarDecl):
+            self._walk_dead(node.init, dead_env)
+        elif isinstance(node, jp.ReturnStmt):
+            self._walk_dead(node.value, dead_env)
+        elif isinstance(node, jp.IfStmt):
+            self._walk_dead(node.then_body, dead_env)
+            self._walk_dead(node.else_body, dead_env)
+
+    # ------------------------------------------------------------------ expressions
+    def eval_expr(self, node, env):
+        if node is None:
+            return EMPTY
+        if isinstance(node, jp.Literal):
+            if node.lit_kind == "str":
+                return const_av(node.value)
+            if node.lit_kind == "char":
+                return const_av(node.value)
+            return EMPTY
+        if isinstance(node, jp.Ident):
+            return env.get(node.name, self.cls.field_env)
+        if isinstance(node, jp.BinOp):
+            if node.op == "+":
+                return concat([self.eval_expr(node.left, env), self.eval_expr(node.right, env)])
+            return join([self.eval_expr(node.left, env), self.eval_expr(node.right, env)]).without_const()
+        if isinstance(node, jp.UnaryOp):
+            return self.eval_expr(node.operand, env)
+        if isinstance(node, jp.TernaryExpr):
+            cbool = self._const_bool(node.test)
+            if cbool is True:
+                return self.eval_expr(node.then_expr, env)
+            if cbool is False:
+                return self.eval_expr(node.else_expr, env)
+            self.eval_expr(node.test, env)
+            return join([self.eval_expr(node.then_expr, env), self.eval_expr(node.else_expr, env)])
+        if isinstance(node, jp.CastExpr):
+            av = self.eval_expr(node.expr, env)
+            stype = _simple_name(node.type_name)
+            if stype in JAVA_SAFE_TYPES and av.tainted:
+                return av.cleanse((ALL,), "Java cast to safe type `(%s)`" % stype, "type")
+            return av
+        if isinstance(node, jp.SubscriptExpr):
+            return self.eval_expr(node.obj, env).without_const()
+        if isinstance(node, jp.ArrayInit):
+            return join([self.eval_expr(e, env) for e in node.elts]).without_const()
+        if isinstance(node, jp.AssignExpr):
+            rhs = self.eval_expr(node.value, env)
+            if isinstance(node.target, jp.Ident):
+                if node.op == "+=":
+                    cur = env.get(node.target.name, self.cls.field_env)
+                    res = concat([cur, rhs])
+                else:
+                    res = rhs
+                stype = env.var_types.get(node.target.name)
+                if stype in JAVA_SAFE_TYPES and res.tainted:
+                    res = res.cleanse((ALL,), "Java safe variable type `%s`" % stype, "type")
+                env.set(node.target.name, res.step(_step(self.fp, node.target, "assigned to `%s`" % node.target.name)))
+                return res
+            return rhs
+        if isinstance(node, jp.MemberAccess):
+            if isinstance(node.obj, jp.Ident) and node.obj.name == "this":
+                return env.get(node.attr, self.cls.field_env)
+            return self.eval_expr(node.obj, env).without_const()
+        if isinstance(node, jp.NewExpr):
+            return self._eval_new(node, env, reachable=env.reachable)
+        if isinstance(node, jp.CallExpr):
+            return self._eval_call(node, env, reachable=env.reachable)
+        return EMPTY
+
+    def _eval_new(self, node, env, reachable=True):
+        nt = _simple_name(node.type_name)
+        if node.array_elts is not None:
+            return join([self.eval_expr(e, env) for e in node.array_elts]).without_const()
+
+        arg_avs = [self.eval_expr(a, env) for a in node.args]
+
+        # Safe numeric/value wrappers: new BigDecimal(x), new Integer(x)
+        if nt in JAVA_SAFE_NEW_TYPES:
+            return join(arg_avs).cleanse((ALL,), "safe Java value constructor `new %s(...)`" % nt, "type")
+
+        # Path traversal I/O constructors: new FileInputStream(p), new FileOutputStream(p), ...
+        if nt in FILE_CTOR_TYPES and nt != "File":
+            target = self._combine_file_args(arg_avs)
+            self._emit_sink("JAVA-PATH", node, "new %s(...)" % nt, target, reachable=reachable)
+            return target.step(_step(self.fp, node, "new %s(...)" % nt))
+
+        # File / Path propagator (does not fire until actual I/O!)
+        if nt == "File":
+            combined = self._combine_file_args(arg_avs)
+            return combined.step(_step(self.fp, node, "new File(...)"))
+
+        # ProcessBuilder(cmd...)
+        if nt == "ProcessBuilder":
+            cmd_avs = self._extract_cmd_elements(node.args, env)
+            self._check_cmd_elements(node, "new ProcessBuilder(...)", cmd_avs, reachable=reachable)
+            return join(cmd_avs).without_const()
+
+        # Apache HttpClient: new HttpGet(url), new HttpPost(url), etc.
+        if nt in ("HttpGet", "HttpPost", "HttpPut", "HttpDelete", "HttpPatch", "HttpHead") and arg_avs:
+            self._emit_sink("JAVA-SSRF", node, "new %s(...)" % nt, arg_avs[0], reachable=reachable)
+            return arg_avs[0]
+
+        # FreeMarker SSTI: new Template("name", new StringReader(tainted), cfg)
+        if nt == "Template" and len(arg_avs) >= 2:
+            self._emit_sink("JAVA-SSTI", node, "new Template(...)", arg_avs[1], reachable=reachable)
+            return arg_avs[1]
+
+        # Propagating wrapper constructors: URL, URI, StringReader, ByteArrayInputStream, ObjectInputStream, XMLDecoder, StreamSource, StringBuilder
+        if nt in ("URL", "URI", "StringReader", "BufferedReader", "InputStreamReader",
+                  "ByteArrayInputStream", "ObjectInputStream", "XMLDecoder",
+                  "StreamSource", "InputSource", "StringBuilder", "StringBuffer",
+                  "String", "ArrayList", "LinkedList"):
+            return join(arg_avs).step(_step(self.fp, node, "new %s(...)" % nt))
+
+        return join(arg_avs).without_const() if arg_avs else EMPTY
+
+    def _combine_file_args(self, arg_avs):
+        if not arg_avs:
+            return EMPTY
+        if len(arg_avs) == 1:
+            return arg_avs[0]
+        return concat([arg_avs[0], const_av("/"), arg_avs[1]])
+
+    def _extract_cmd_elements(self, arg_nodes, env):
+        """Extract ordered command elements for ProcessBuilder / Runtime.exec(String[])."""
+        if len(arg_nodes) == 1:
+            a0 = arg_nodes[0]
+            if isinstance(a0, jp.NewExpr) and a0.array_elts is not None:
+                return [self.eval_expr(e, env) for e in a0.array_elts]
+            if isinstance(a0, jp.CallExpr) and isinstance(a0.callee, jp.MemberAccess):
+                if a0.callee.attr in ("asList", "of"):
+                    return [self.eval_expr(e, env) for e in a0.args]
+            return [self.eval_expr(a0, env)]
+        return [self.eval_expr(a, env) for a in arg_nodes]
+
+    def _check_cmd_elements(self, node, sink_name, cmd_avs, reachable=True):
+        if not cmd_avs:
+            return
+        if len(cmd_avs) == 1:
+            self._emit_sink("JAVA-CMDI", node, sink_name, cmd_avs[0], reachable=reachable)
+            return
+        prog = cmd_avs[0]
+        rest = join(cmd_avs[1:])
+        if prog.tainted:
+            self._emit_sink("JAVA-CMDI", node, sink_name, prog, reachable=reachable)
+            return
+        if prog.const is not None and prog.const.strip().lower() in JAVA_SHELLS:
+            self._emit_sink("JAVA-CMDI", node, sink_name, rest, reachable=reachable)
+            return
+        if rest.tainted:
+            self._emit_sink(
+                "JAVA-CMDI", node, sink_name, rest, reachable=reachable,
+                position_error="Command passed as argument array/list with constant non-shell executable %r." % (prog.const,),
+            )
+
+    def _eval_call(self, node, env, reachable=True):
+        arg_avs = [self.eval_expr(a, env) for a in node.args]
+        dotted = _dotted(node.callee)
+
+        # 1) Static / qualified method calls
+        if dotted:
+            # Local sources: System.getenv / System.getProperty
+            if dotted in LOCAL_SOURCE_CALLS:
+                step = _step(self.fp, node, "local source `%s(...)`" % dotted)
+                return AV((Flow("local", dotted, (step,)),))
+
+            # Type casts: Integer.parseInt, Long.parseLong, UUID.fromString, etc.
+            if dotted in JAVA_TYPE_CAST_CALLS:
+                return join(arg_avs).cleanse((ALL,), "Java safe type conversion `%s()`" % dotted, "type")
+
+            # Known sanitizers
+            if dotted in JAVA_SANITIZERS:
+                cats = JAVA_SANITIZERS[dotted]
+                return join(arg_avs).cleanse(cats, "sanitized by `%s()`" % dotted, "sanitizer")
+
+            # String.format(fmt, args...)
+            if dotted == "String.format" and arg_avs:
+                return self._eval_string_format(arg_avs)
+
+            # String.valueOf / Objects.toString
+            if dotted in ("String.valueOf", "Objects.toString", "URI.create", "Paths.get", "Path.of", "Base64.getDecoder().decode"):
+                return self._combine_file_args(arg_avs) if dotted in ("Paths.get", "Path.of") else join(arg_avs)
+
+            # java.nio.file.Files.* sinks
+            if dotted.startswith("Files.") and dotted.split(".", 1)[1] in NIO_FILES_SINKS and arg_avs:
+                self._emit_sink("JAVA-PATH", node, dotted, arg_avs[0], reachable=reachable)
+                return arg_avs[0]
+
+            # Fastjson: JSON.parseObject / JSON.parse
+            if dotted in ("JSON.parseObject", "JSON.parse") and arg_avs:
+                self._emit_sink("JAVA-DESER", node, dotted, arg_avs[0], reachable=reachable)
+                return arg_avs[0]
+
+            # OGNL / MVEL
+            if dotted in ("Ognl.getValue", "MVEL.eval") and arg_avs:
+                self._emit_sink("JAVA-CODEI", node, dotted, arg_avs[0], reachable=reachable)
+                return arg_avs[0]
+
+            # Velocity.evaluate(ctx, writer, logTag, templateString)
+            if dotted == "Velocity.evaluate" and len(arg_avs) >= 4:
+                self._emit_sink("JAVA-SSTI", node, dotted, arg_avs[3], reachable=reachable)
+                return EMPTY
+
+            # WebClient.create(url)
+            if dotted == "WebClient.create" and arg_avs:
+                self._emit_sink("JAVA-SSRF", node, dotted, arg_avs[0], reachable=reachable)
+                return arg_avs[0]
+
+            # HttpRequest.newBuilder(URI.create(url))
+            if dotted == "HttpRequest.newBuilder" and arg_avs:
+                self._emit_sink("JAVA-SSRF", node, dotted, arg_avs[0], reachable=reachable)
+                return arg_avs[0]
+
+        # 2) Member method call: recv.method(args...)
+        if isinstance(node.callee, jp.MemberAccess):
+            mname = node.callee.attr
+            recv_node = node.callee.obj
+            recv_av = self.eval_expr(recv_node, env)
+            recv_name = recv_node.name if isinstance(recv_node, jp.Ident) else None
+            recv_type = env.var_types.get(recv_name) if recv_name else None
+
+            # HttpServletRequest source methods
+            if recv_name in env.request_vars and mname in REQUEST_SOURCE_METHODS:
+                step = _step(self.fp, node, "HTTP source `%s.%s()`" % (recv_name, mname))
+                return AV((Flow("remote", "%s.%s()" % (recv_name, mname), (step,)),))
+
+            # HttpServletResponse.setContentType("text/plain" / "application/json")
+            if recv_name in env.response_vars and mname == "setContentType" and arg_avs:
+                ct = (arg_avs[0].const or "").lower()
+                if ct and "html" not in ct:
+                    env.response_plain = True
+                return EMPTY
+
+            # response.getWriter() / getOutputStream()
+            if recv_name in env.response_vars and mname in ("getWriter", "getOutputStream"):
+                return AV((), frozenset(["__HTTP_WRITER__"]), None, None)
+
+            # XSS sink: response.getWriter().write/print/println(x) or writer.write(x)
+            if mname in ("write", "print", "println") and arg_avs:
+                is_http_writer = (
+                    (recv_name in env.writer_vars)
+                    or ("__HTTP_WRITER__" in recv_av.frags)
+                )
+                if is_http_writer:
+                    pos_err = "HTTP response Content-Type is non-HTML." if env.response_plain else None
+                    self._emit_sink("JAVA-XSS", node, "HttpServletResponse.%s" % mname, arg_avs[0],
+                                    reachable=reachable, position_error=pos_err)
+                    return EMPTY
+
+            # XXE factory hardening: dbf.setFeature(...), dbf.setAttribute(...), xif.setProperty(...)
+            if recv_name and mname in ("setFeature", "setAttribute", "setProperty") and len(arg_avs) >= 2:
+                if self._is_xxe_hardening_call(node.args[0], node.args[1], arg_avs[0]):
+                    env.xxe_safe_vars.add(recv_name)
+                return EMPTY
+
+            # XXE sink: docBuilder.parse(x), saxParser.parse(x, h), xmlInputFactory.createXMLStreamReader(x), transformer.transform(src, res)
+            if mname in ("parse", "createXMLStreamReader", "createXMLEventReader", "transform", "unmarshal") and arg_avs:
+                is_xml_recv = (
+                    recv_type in ("DocumentBuilder", "SAXParser", "XMLInputFactory", "Transformer", "Unmarshaller", "SAXBuilder", "SAXReader")
+                    or (recv_name and any(k in recv_name.lower() for k in ("xml", "docbuilder", "sax", "parser", "builder", "transformer", "unmarshaller")))
+                    or (isinstance(recv_node, jp.CallExpr) and isinstance(recv_node.callee, jp.MemberAccess)
+                        and recv_node.callee.attr in ("newDocumentBuilder", "newSAXParser", "newTransformer"))
+                )
+                if is_xml_recv:
+                    is_safe = self._is_xxe_safe_receiver(recv_node, env)
+                    pos_err = "XML parser hardened against DTD/external entities (XXE disabled)." if is_safe else None
+                    self._emit_sink("JAVA-XXE", node, "%s.%s" % (recv_type or recv_name or "XmlParser", mname),
+                                    arg_avs[0], reachable=reachable, position_error=pos_err)
+                    return EMPTY
+
+            # Jackson ObjectMapper default typing toggle + readValue
+            if mname in ("enableDefaultTyping", "activateDefaultTyping") and recv_name:
+                env.default_typing_vars.add(recv_name)
+                return recv_av
+            if mname == "readValue" and arg_avs and (recv_type == "ObjectMapper" or (recv_name and "mapper" in recv_name.lower())):
+                if recv_name in env.default_typing_vars:
+                    self._emit_sink("JAVA-DESER", node, "ObjectMapper.readValue (defaultTyping enabled)",
+                                    arg_avs[0], reachable=reachable)
+                else:
+                    self._emit_sink("JAVA-DESER", node, "ObjectMapper.readValue",
+                                    arg_avs[0], reachable=reachable,
+                                    position_error="Jackson ObjectMapper without default typing is safe against polymorphic RCE.")
+                return arg_avs[0]
+
+            # ObjectInputStream / XMLDecoder .readObject() / .readUnshared()
+            if mname in ("readObject", "readUnshared"):
+                self._emit_sink("JAVA-DESER", node, "%s.%s" % (recv_type or "ObjectInputStream", mname),
+                                recv_av, reachable=reachable)
+                return recv_av
+
+            # SnakeYAML: yaml.load(x) / yaml.loadAs(x, cls)
+            if mname in ("load", "loadAs", "loadAll") and arg_avs and (recv_type == "Yaml" or (recv_name and "yaml" in recv_name.lower())):
+                is_safe = (recv_name in env.yaml_safe_vars) or (
+                    isinstance(recv_node, jp.NewExpr) and recv_node.args and self._has_safe_yaml_ctor(recv_node.args[0])
+                )
+                pos_err = "SnakeYAML configured with SafeConstructor." if is_safe else None
+                self._emit_sink("JAVA-DESER", node, "Yaml.%s" % mname, arg_avs[0],
+                                reachable=reachable, position_error=pos_err)
+                return arg_avs[0]
+
+            # XStream: xstream.fromXML(x)
+            if mname in ("allowTypes", "allowTypesByWildcard", "addPermission") and recv_name:
+                env.xstream_safe_vars.add(recv_name)
+                return EMPTY
+            if mname == "fromXML" and arg_avs:
+                pos_err = "XStream type allowlist configured." if (recv_name in env.xstream_safe_vars) else None
+                self._emit_sink("JAVA-DESER", node, "XStream.fromXML", arg_avs[0],
+                                reachable=reachable, position_error=pos_err)
+                return arg_avs[0]
+
+            # Runtime.getRuntime().exec(...)
+            if mname == "exec" and arg_avs:
+                is_runtime = (
+                    recv_type == "Runtime"
+                    or (isinstance(recv_node, jp.CallExpr) and _dotted(recv_node.callee) == "Runtime.getRuntime")
+                    or (recv_name and "runtime" in recv_name.lower())
+                )
+                if is_runtime:
+                    cmd_avs = self._extract_cmd_elements(node.args, env)
+                    self._check_cmd_elements(node, "Runtime.exec", cmd_avs, reachable=reachable)
+                    return EMPTY
+
+            # ProcessBuilder.command(...)
+            if mname == "command" and arg_avs and (recv_type == "ProcessBuilder" or (recv_name and recv_name in env.pb_cmds)):
+                cmd_avs = self._extract_cmd_elements(node.args, env)
+                if recv_name:
+                    env.pb_cmds[recv_name] = cmd_avs
+                self._check_cmd_elements(node, "ProcessBuilder.command", cmd_avs, reachable=reachable)
+                return recv_av
+
+            # SQL sinks: Statement / Connection / JdbcTemplate / EntityManager / Session
+            if mname in ("executeQuery", "executeUpdate", "execute", "addBatch", "prepareStatement",
+                         "query", "queryForObject", "queryForList", "queryForMap", "update",
+                         "createNativeQuery", "createQuery", "createSQLQuery"):
+                is_sql = (
+                    recv_type in SQL_TYPES
+                    or (recv_name and (recv_name in SQL_RECEIVER_NAMES or any(s in recv_name.lower() for s in ("stmt", "jdbc", "conn", "entitymanager", "session"))))
+                )
+                if is_sql and arg_avs:
+                    # PreparedStatement.executeQuery() with 0 args is already skipped by `and arg_avs`.
+                    extra_tainted = any(a.tainted for a in arg_avs[1:])
+                    self._emit_sink("JAVA-SQLI", node, "%s.%s" % (recv_type or recv_name or "SQL", mname),
+                                    arg_avs[0], reachable=reachable, extra_tainted_args=extra_tainted)
+                    return EMPTY
+                if is_sql and not arg_avs:
+                    return EMPTY
+
+            # SSRF sinks: URL.openConnection / openStream
+            if mname in ("openConnection", "openStream"):
+                self._emit_sink("JAVA-SSRF", node, "URL.%s" % mname, recv_av, reachable=reachable)
+                return EMPTY
+
+            # SSRF sinks: RestTemplate / WebClient / HttpRequest.Builder / OkHttp Request.Builder
+            if mname in HTTP_CLIENT_METHODS and arg_avs:
+                is_http = (
+                    recv_type in HTTP_CLIENT_TYPES
+                    or (recv_name and any(k in recv_name.lower() for k in ("rest", "http", "webclient", "client")))
+                )
+                if is_http:
+                    idx = HTTP_CLIENT_METHODS[mname]
+                    if idx < len(arg_avs):
+                        self._emit_sink("JAVA-SSRF", node, "%s.%s" % (recv_type or recv_name or "HttpClient", mname),
+                                        arg_avs[idx], reachable=reachable)
+                    return EMPTY
+
+            if mname in ("uri", "url") and arg_avs:
+                # HttpRequest.newBuilder().uri(URI.create(u)) / webClient.get().uri(u) / new Request.Builder().url(u)
+                self._emit_sink("JAVA-SSRF", node, "HTTP.%s" % mname, arg_avs[0], reachable=reachable)
+                return arg_avs[0]
+
+            # Code injection: ScriptEngine.eval, GroovyShell.evaluate, SpEL parseExpression().getValue()
+            if mname == "eval" and arg_avs and (recv_type == "ScriptEngine" or (recv_name and "engine" in recv_name.lower())):
+                self._emit_sink("JAVA-CODEI", node, "ScriptEngine.eval", arg_avs[0], reachable=reachable)
+                return EMPTY
+            if mname == "evaluate" and arg_avs and (recv_type == "GroovyShell" or (recv_name and "groovy" in recv_name.lower())):
+                self._emit_sink("JAVA-CODEI", node, "GroovyShell.evaluate", arg_avs[0], reachable=reachable)
+                return EMPTY
+            if mname == "parseExpression" and arg_avs:
+                return arg_avs[0].step(_step(self.fp, node, "SpEL parseExpression(...)"))
+            if mname == "getValue" and (recv_type == "Expression" or (
+                isinstance(recv_node, jp.CallExpr) and isinstance(recv_node.callee, jp.MemberAccess)
+                and recv_node.callee.attr == "parseExpression"
+            )):
+                safe_ctx = False
+                if node.args:
+                    a0 = node.args[0]
+                    if isinstance(a0, jp.Ident) and a0.name in env.spel_safe_ctx_vars:
+                        safe_ctx = True
+                    elif isinstance(a0, jp.CallExpr) and "SimpleEvaluationContext" in (_dotted(a0.callee) or ""):
+                        safe_ctx = True
+                pos_err = "SpEL evaluated with SimpleEvaluationContext (restricted)." if safe_ctx else None
+                self._emit_sink("JAVA-CODEI", node, "SpEL.getValue", recv_av,
+                                reachable=reachable, position_error=pos_err)
+                return EMPTY
+
+            # Thymeleaf SSTI: templateEngine.process(tpl, ctx)
+            if mname == "process" and arg_avs and (recv_type in ("TemplateEngine", "SpringTemplateEngine", "ITemplateEngine")
+                                                   or (recv_name and "template" in recv_name.lower())):
+                self._emit_sink("JAVA-SSTI", node, "TemplateEngine.process", arg_avs[0], reachable=reachable)
+                return EMPTY
+
+            # File.delete()
+            if mname == "delete" and not arg_avs and (recv_type == "File" or (recv_name and "file" in recv_name.lower())):
+                self._emit_sink("JAVA-PATH", node, "File.delete", recv_av, reachable=reachable)
+                return EMPTY
+
+            # Method-level sanitizers: path.getFileName(), encoder.encodeForHTML(x), policy.sanitize(x)
+            if mname in JAVA_SANITIZERS:
+                cats = JAVA_SANITIZERS[mname]
+                base_av = join(arg_avs) if arg_avs else recv_av
+                return base_av.cleanse(cats, "sanitized by `.%s()`" % mname, "sanitizer")
+
+            # StringBuilder / StringBuffer .append(x) mutator!
+            if mname == "append" and arg_avs:
+                res = concat([recv_av] + arg_avs)
+                if recv_name:
+                    env.set(recv_name, res)
+                return res
+
+            # Inter-procedural project method call
+            callee_mi = self.proj.resolve_callee(self.cls, node.callee, env, len(arg_avs))
+            if callee_mi is not None:
+                return self._apply_project_summary(callee_mi, node, arg_avs, reachable=reachable)
+
+            # Standard Java propagators on receiver / args
+            parts = []
+            if mname in JAVA_RECEIVER_PROPAGATORS:
+                parts.append(recv_av)
+            if mname in JAVA_ARG_PROPAGATORS:
+                spec = JAVA_ARG_PROPAGATORS[mname]
+                if spec == "all":
+                    parts.extend(arg_avs)
+                else:
+                    for i in spec:
+                        if i < len(arg_avs):
+                            parts.append(arg_avs[i])
+            if parts:
+                if mname == "concat":
+                    return concat(parts)
+                return join(parts).without_const()
+            return EMPTY
+
+        # 3) Direct project method call: helper(args...)
+        callee_mi = self.proj.resolve_callee(self.cls, node.callee, env, len(arg_avs))
+        if callee_mi is not None:
+            return self._apply_project_summary(callee_mi, node, arg_avs, reachable=reachable)
+
+        return EMPTY
+
+    def _apply_project_summary(self, callee_mi, call_node, arg_avs, reachable=True):
+        summary = self.proj.summaries.get(callee_mi.key)
+        if summary is None:
+            return EMPTY
+        call_step = _step(self.fp, call_node, "passed to `%s.%s()`" % (callee_mi.cls.name, callee_mi.name))
+        for ps in summary.param_sinks:
+            if 0 <= ps.param_idx < len(arg_avs):
+                arg_av = arg_avs[ps.param_idx]
+                if not arg_av.tainted:
+                    continue
+                inst_flows = tuple(_instantiate_flow(ps.param_flow, cf, call_step) for cf in arg_av.flows)
+                inst_av = AV(inst_flows, arg_av.frags, arg_av.prefix, None)
+                if self.collect:
+                    f_list, s_list = verify_candidate(
+                        rule_id=ps.rule_id, file=ps.file, line=ps.line, col=ps.col,
+                        sink_name=ps.sink_name, target_av=inst_av, reachable=reachable,
+                    )
+                    self.findings.extend(f_list)
+                    self.suppressed.extend(s_list)
+                else:
+                    for f in inst_flows:
+                        if f.kind == "param" and isinstance(f.origin, int):
+                            self.param_sinks.append(JavaParamSink(
+                                f.origin, f, ps.rule_id, ps.file, ps.line, ps.col, ps.sink_name
+                            ))
+        return _instantiate_av(summary.ret_av, arg_avs, call_step)
+
+    def _eval_string_format(self, arg_avs):
+        fmt_av = arg_avs[0]
+        rest = arg_avs[1:]
+        if fmt_av.const is None:
+            return join(arg_avs).without_const()
+        fmt = fmt_av.const
+        parts = []
+        last = 0
+        idx = 0
+        for m in PRINTF_SPEC_RE.finditer(fmt):
+            if m.start() > last:
+                parts.append(const_av(fmt[last:m.start()]))
+            conv = m.group(1)
+            if conv in ("%", "n"):
+                parts.append(const_av("%" if conv == "%" else "\n"))
+            else:
+                av = rest[idx] if idx < len(rest) else EMPTY
+                idx += 1
+                if conv in "doxXeEfgGaA":
+                    av = av.cleanse((ALL,), "numeric String.format specifier `%%%s`" % conv, "type")
+                parts.append(av)
+            last = m.end()
+        if last < len(fmt):
+            parts.append(const_av(fmt[last:]))
+        return concat(parts)
+
+    def _is_xxe_hardening_call(self, arg0_node, arg1_node, arg0_av):
+        feat_str = arg0_av.const or ""
+        feat_ident = _dotted(arg0_node) or ""
+        feat_attr = feat_ident.rsplit(".", 1)[-1] if feat_ident else ""
+        if feat_str in XXE_SAFE_FEATURES or feat_attr in XXE_SAFE_CONST_NAMES:
+            # For disallow-doctype-decl -> true; for external-entities/SUPPORT_DTD -> false; for ACCESS_EXTERNAL_DTD -> ""
+            if isinstance(arg1_node, jp.Literal):
+                if "disallow-doctype" in feat_str or feat_attr == "FEATURE_SECURE_PROCESSING":
+                    return arg1_node.value is True
+                if arg1_node.value is False or arg1_node.value == "":
+                    return True
+            if isinstance(arg1_node, jp.MemberAccess) and arg1_node.attr == "FALSE":
+                return True
+        return False
+
+    def _is_xxe_safe_receiver(self, recv_node, env):
+        if isinstance(recv_node, jp.Ident):
+            return recv_node.name in env.xxe_safe_vars
+        if isinstance(recv_node, jp.CallExpr) and isinstance(recv_node.callee, jp.MemberAccess):
+            inner = recv_node.callee.obj
+            if isinstance(inner, jp.Ident):
+                return inner.name in env.xxe_safe_vars
+        return False
+
+    def _emit_sink(self, rule_id, node, sink_name, target_av, reachable=True,
+                   position_error=None, extra_tainted_args=False):
+        if not self.collect:
+            if not reachable or position_error is not None or target_av is None:
+                return
+            for f in target_av.flows:
+                if f.kind == "param" and isinstance(f.origin, int) and not f.blocked(rule_id):
+                    self.param_sinks.append(JavaParamSink(
+                        f.origin, f, rule_id, self.fp, node.line, node.col, sink_name
+                    ))
+            return
+
+        f_list, s_list = verify_candidate(
+            rule_id=rule_id,
+            file=self.fp,
+            line=node.line,
+            col=node.col,
+            sink_name=sink_name,
+            target_av=target_av,
+            reachable=reachable,
+            position_error=position_error,
+            extra_tainted_args=extra_tainted_args,
+        )
+        self.findings.extend(f_list)
+        self.suppressed.extend(s_list)
+
+    # ------------------------------------------------------------------ guards & helpers
+    def _const_bool(self, node):
+        if isinstance(node, jp.Literal) and node.lit_kind == "bool":
+            return bool(node.value)
+        if isinstance(node, jp.UnaryOp) and node.op == "!":
+            inner = self._const_bool(node.operand)
+            return (not inner) if inner is not None else None
+        return None
+
+    def _expr_terminates(self, node):
+        if isinstance(node, jp.CallExpr):
+            d = _dotted(node.callee)
+            if d in JAVA_TERMINATORS:
+                return True
+        return False
+
+    def _extract_guards(self, test, env):
+        """Extract path-sensitive barrier guards (true_ref, false_ref) for Java conditions."""
+        t_ref, f_ref = {}, {}
+
+        def add(target, var, cats, text):
+            target.setdefault(var, []).append((cats, text))
+
+        if isinstance(test, jp.UnaryOp) and test.op == "!":
+            it, if_ = self._extract_guards(test.operand, env)
+            return if_, it
+
+        if isinstance(test, jp.BinOp) and test.op == "&&":
+            lt, _ = self._extract_guards(test.left, env)
+            rt, _ = self._extract_guards(test.right, env)
+            for k, v in lt.items():
+                t_ref.setdefault(k, []).extend(v)
+            for k, v in rt.items():
+                t_ref.setdefault(k, []).extend(v)
+            return t_ref, f_ref
+
+        if isinstance(test, jp.BinOp) and test.op == "||":
+            lt, lf = self._extract_guards(test.left, env)
+            rt, rf = self._extract_guards(test.right, env)
+            # If both sides allowlist the same variable: x.equals("a") || x.equals("b")
+            for k in (set(lt) & set(rt)):
+                t_ref.setdefault(k, []).extend(lt[k])
+            for k, v in lf.items():
+                f_ref.setdefault(k, []).extend(v)
+            for k, v in rf.items():
+                f_ref.setdefault(k, []).extend(v)
+            return t_ref, f_ref
+
+        if isinstance(test, jp.CallExpr) and isinstance(test.callee, jp.MemberAccess):
+            m = test.callee.attr
+            recv = test.callee.obj
+
+            # 1) Allowlist: ALLOWED.contains(x) / List.of(...).contains(x) / Set.of(...).contains(x)
+            if m == "contains" and len(test.args) == 1 and isinstance(test.args[0], jp.Ident):
+                add(t_ref, test.args[0].name, (ALL,), "allowlist guard `.contains(%s)`" % test.args[0].name)
+
+            # 2) Constant equality: x.equals("abc") or "abc".equals(x)
+            if m in ("equals", "equalsIgnoreCase") and len(test.args) == 1:
+                if isinstance(recv, jp.Ident) and isinstance(test.args[0], jp.Literal):
+                    add(t_ref, recv.name, (ALL,), "constant equality guard `%s.equals(...)`" % recv.name)
+                elif isinstance(recv, jp.Literal) and isinstance(test.args[0], jp.Ident):
+                    add(t_ref, test.args[0].name, (ALL,), "constant equality guard `.equals(%s)`" % test.args[0].name)
+
+            # 3) Regex validation: x.matches("^[a-zA-Z0-9_]+$") / Pattern.matches(re, x) / pattern.matcher(x).matches()
+            if m == "matches":
+                if isinstance(recv, jp.Ident) and len(test.args) == 1:
+                    add(t_ref, recv.name, (ALL,), "regex validation guard `%s.matches(...)`" % recv.name)
+                elif isinstance(recv, jp.Ident) and recv.name == "Pattern" and len(test.args) == 2 and isinstance(test.args[1], jp.Ident):
+                    add(t_ref, test.args[1].name, (ALL,), "Pattern.matches validation guard on `%s`" % test.args[1].name)
+                elif isinstance(recv, jp.CallExpr) and isinstance(recv.callee, jp.MemberAccess) and recv.callee.attr == "matcher":
+                    if recv.args and isinstance(recv.args[0], jp.Ident):
+                        add(t_ref, recv.args[0].name, (ALL,), "Pattern.matcher validation guard on `%s`" % recv.args[0].name)
+
+            # 4) Path containment: f.getCanonicalPath().startsWith(base) / p.normalize().startsWith(base) / p.toRealPath().startsWith(base)
+            if m == "startsWith" and len(test.args) == 1:
+                root_var = self._path_guard_root(recv)
+                if root_var:
+                    add(t_ref, root_var, ("JAVA-PATH",), "canonical/normalized path prefix containment guard on `%s`" % root_var)
+
+        return t_ref, f_ref
+
+    def _path_guard_root(self, node):
+        cur = node
+        saw_norm = False
+        while isinstance(cur, jp.CallExpr) and isinstance(cur.callee, jp.MemberAccess):
+            if cur.callee.attr in ("getCanonicalPath", "getCanonicalFile", "normalize", "toRealPath", "toAbsolutePath"):
+                saw_norm = True
+            cur = cur.callee.obj
+        if saw_norm and isinstance(cur, jp.Ident):
+            return cur.name
+        return None

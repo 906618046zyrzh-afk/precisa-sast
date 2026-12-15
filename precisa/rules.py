@@ -35,6 +35,12 @@ RULES = {
 # Rules that are relevant when the source is local (CLI argv, input(), env).
 LOCAL_RULES = {"PY-CMDI", "PY-CODEI", "PY-SQLI", "PY-DESER", "PY-SSTI"}
 
+
+def register_rules(rules_dict, local_rules=()):
+    """Register additional language rules into the global RULES / LOCAL_RULES registry."""
+    RULES.update(rules_dict)
+    LOCAL_RULES.update(local_rules)
+
 WEB_FRAMEWORKS = {"flask", "django", "fastapi", "starlette", "rest_framework", "aiohttp", "tornado",
                   "pyramid", "falcon", "sanic", "quart", "bottle", "werkzeug"}
 WEB_REQUEST_QN = {"flask.request", "quart.request", "bottle.request", "flask.globals.request"}
