@@ -463,7 +463,7 @@ class JavaProjectAnalyzer(object):
                     all_findings.setdefault(af.key(), af)
 
         surface = extract_java_attack_surface(self.files)
-        for bf in run_java_biz_audit(self.files, self.classes_by_name, surface):
+        for bf in run_java_biz_audit(self.files, self.classes_by_name, surface, impls_by_interface=self.impls_by_interface):
             all_findings.setdefault(bf.key(), bf)
 
         findings_list = sorted(all_findings.values(), key=lambda x: (x.file, x.line, x.col, x.rule_id))
@@ -1344,7 +1344,7 @@ class _JavaMethodInterpreter(object):
             if mname in HTTP_CLIENT_METHODS and arg_avs:
                 is_http = (
                     recv_type in HTTP_CLIENT_TYPES
-                    or (recv_name and any(k in recv_name.lower() for k in ("rest", "http", "webclient", "client")))
+                    or (recv_name and any(k in recv_name.lower() for k in ("rest", "http", "webclient", "okhttp")))
                 )
                 if is_http:
                     idx = HTTP_CLIENT_METHODS[mname]

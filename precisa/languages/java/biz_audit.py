@@ -27,9 +27,10 @@ IDOR_SINK_METHODS = {
 }
 OWNERSHIP_HINT_NAMES = {
     "SecurityContextHolder", "StpUtil", "getPrincipal", "getCurrentUser", "currentUser",
-    "getLoginUser", "loginUser", "getUserId", "currentUserId", "getOwnerId", "ownerId",
-    "checkOwner", "verifyOwner", "assertOwner", "belongTo", "findByIdAndUserId",
-    "findByIdAndOwnerId", "findByIdAndCustomerId", "getSubject",
+    "getCurrentMember", "currentMember", "getLoginUser", "loginUser", "getUserId", "currentUserId",
+    "getOwnerId", "ownerId", "checkOwner", "verifyOwner", "assertOwner", "belongTo",
+    "findByIdAndUserId", "findByIdAndOwnerId", "findByIdAndCustomerId", "getSubject",
+    "andMemberIdEqualTo", "andUserIdEqualTo", "andOwnerIdEqualTo",
 }
 OWNERSHIP_PARAM_TYPES = {
     "Principal", "Authentication", "UserDetails", "LoginUser", "CurrentUser", "HttpSession", "Jwt",
@@ -186,10 +187,11 @@ def _first_str(ann):
     return ""
 
 
-def _resolve_1hop_methods(ci, mi, classes_by_name):
-    """Collect helper/service MethodInfo objects directly called by `mi`."""
+def _resolve_1hop_methods(ci, mi, classes_by_name, impls_by_interface=None):
+    """Collect helper/service MethodInfo objects (including Interface -> Impl) directly called by `mi`."""
     callees = []
     seen = set()
+    impls = impls_by_interface or {}
     for n in _iter_ast(mi.decl.body):
         if not isinstance(n, jp.CallExpr):
             continue
@@ -213,13 +215,12 @@ def _resolve_1hop_methods(ci, mi, classes_by_name):
                 else:
                     target_type = ci.field_types.get(oname)
                     if not target_type:
-                        # Scan VarDecl inside mi
                         for vn in _iter_ast(mi.decl.body):
                             if isinstance(vn, jp.VarDecl) and vn.name == oname:
                                 target_type = _simple(vn.type_name)
                                 break
                     if target_type:
-                        for tc in classes_by_name.get(target_type, ()):
+                        for tc in list(classes_by_name.get(target_type, ())) + list(impls.get(target_type, ())):
                             for cand in tc.methods.get(mname, ()):
                                 if cand.key not in seen:
                                     seen.add(cand.key)
@@ -310,18 +311,19 @@ def _audit_auth(file_infos, attack_surface, out):
                         continue
                     calls, idents, str_lits, nodes = _collect_method_tokens([mi])
 
-                    # 2a) CSRF disabled + anyRequest().permitAll()
+                    # 2a) CSRF disabled + direct anyRequest().permitAll() (NOT anyRequest().authenticated()!)
                     has_csrf_disable = ("disable" in calls) and ("csrf" in calls or "csrf" in idents)
-                    has_any_permit = ("anyRequest" in calls) and ("permitAll" in calls)
-                    if has_csrf_disable and has_any_permit:
-                        line = mi.decl.line
-                        for n in nodes:
-                            if isinstance(n, jp.CallExpr) and isinstance(n.callee, jp.MemberAccess) and n.callee.attr == "permitAll":
-                                line = n.line
+                    any_permit_line = None
+                    for n in nodes:
+                        if isinstance(n, jp.CallExpr) and isinstance(n.callee, jp.MemberAccess) and n.callee.attr == "permitAll":
+                            obj = n.callee.obj
+                            if isinstance(obj, jp.CallExpr) and isinstance(obj.callee, jp.MemberAccess) and obj.callee.attr == "anyRequest":
+                                any_permit_line = n.line
                                 break
-                        step = Step(fi.filepath, line, 1, "Spring Security disables CSRF and permits all requests")
+                    if has_csrf_disable and any_permit_line is not None:
+                        step = Step(fi.filepath, any_permit_line, 1, "Spring Security disables CSRF and permits all requests via anyRequest().permitAll()")
                         out.append(_make_finding(
-                            "JAVA-AUTH", fi.filepath, line, 1,
+                            "JAVA-AUTH", fi.filepath, any_permit_line, 1,
                             "HttpSecurity.anyRequest().permitAll()",
                             "SecurityFilterChain %s.%s" % (ci.name, mi.name),
                             [step],
@@ -508,6 +510,8 @@ def _audit_idor(ci, mi, http_meta, callees, out):
             if recv_ident in non_dao_recvs or "rest" in recv_ident.lower() or "http" in recv_ident.lower():
                 continue
             recv_t = (m.cls.field_types.get(recv_ident, "") if recv_ident else "").lower()
+            if recv_t in ("map", "hashmap", "linkedhashmap", "concurrenthashmap", "list", "arraylist", "set", "hashset", "properties"):
+                continue
             is_dao_recv = any(h in (recv_ident.lower() + " " + recv_t) for h in ("repo", "dao", "mapper", "service", "store", "manager", "jdbc", "entitymanager", "session"))
             is_domain_verb = any(k in mname.lower() for k in ("byid", "order", "account", "user", "wallet", "invoice", "bill", "card", "loan", "record", "delete", "remove", "cancel", "update"))
             if mname not in IDOR_SINK_METHODS and not (is_dao_recv and is_domain_verb):
@@ -736,7 +740,7 @@ def _audit_sso_bypass(ci, mi, http_meta, callees, out):
     ))
 
 
-def run_java_biz_audit(file_infos, classes_by_name, attack_surface):
+def run_java_biz_audit(file_infos, classes_by_name, attack_surface, impls_by_interface=None):
     """Run deterministic Zero-FP Auth, IDOR, Mass Assignment & Financial Business Logic checks."""
     out = []
     seen = set()
@@ -761,7 +765,7 @@ def run_java_biz_audit(file_infos, classes_by_name, attack_surface):
                     http_meta = _method_http_info(ci, mi)
                     if http_meta is None:
                         continue
-                    callees = _resolve_1hop_methods(ci, mi, classes_by_name)
+                    callees = _resolve_1hop_methods(ci, mi, classes_by_name, impls_by_interface=impls_by_interface)
                     batch = []
                     _audit_idor(ci, mi, http_meta, callees, batch)
                     _audit_mass_assign(ci, mi, http_meta, callees, classes_by_name, batch)
