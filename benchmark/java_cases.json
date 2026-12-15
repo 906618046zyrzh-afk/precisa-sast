@@ -178,5 +178,35 @@
     "file": "java_cases/tn_18_xxe_xmlinputfactory_safe.java",
     "rule": "JAVA-XXE",
     "expected": false
+  },
+  {
+    "file": "java_cases/tp_19_sqli_mybatis_annotation.java",
+    "rule": "JAVA-SQLI",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_19_sqli_mybatis_hash_bind.java",
+    "rule": "JAVA-SQLI",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_20_sqli_dto_getter.java",
+    "rule": "JAVA-SQLI",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_20_sqli_dto_safe_int_getter.java",
+    "rule": "JAVA-SQLI",
+    "expected": false
+  },
+  {
+    "file": "java_cases/tp_21_sqli_interface_impl.java",
+    "rule": "JAVA-SQLI",
+    "expected": true
+  },
+  {
+    "file": "java_cases/tn_21_sqli_interface_impl_prepared.java",
+    "rule": "JAVA-SQLI",
+    "expected": false
   }
 ]

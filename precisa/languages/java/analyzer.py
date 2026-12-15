@@ -4,6 +4,8 @@ import re
 from collections import namedtuple
 
 from precisa.languages.java import parser as jp
+from precisa.languages.java.mybatis import collect_mybatis_xml_stmts, extract_mybatis_annotation_stmts
+from precisa.languages.java.surface import extract_java_attack_surface
 from precisa.languages.java.rules import (
     FILE_CTOR_TYPES,
     HTTP_CLIENT_METHODS,
@@ -226,9 +228,11 @@ class JavaProjectAnalyzer(object):
         self.custom = custom_rules
         self.max_iters = max_fixpoint_iters
         self.files = []
-        self.classes_by_name = {}  # simple class name -> list[JavaClassInfo]
-        self.methods = {}          # key -> JavaMethodInfo
-        self.summaries = {}        # key -> JavaFunctionSummary
+        self.classes_by_name = {}   # simple class name -> list[JavaClassInfo]
+        self.impls_by_interface = {} # interface/super simple name -> list[JavaClassInfo]
+        self.mybatis_stmts = {}     # (mapper_simple_name, method_id) -> MyBatisStmt
+        self.methods = {}           # key -> JavaMethodInfo
+        self.summaries = {}         # key -> JavaFunctionSummary
         self.parse_errors = []
 
     def index_files(self, files):
@@ -249,6 +253,15 @@ class JavaProjectAnalyzer(object):
         ci = JavaClassInfo(fi, decl, qualname)
         fi.classes[qualname] = ci
         self.classes_by_name.setdefault(decl.name, []).append(ci)
+        # Track Interface -> Impl and Subclass -> Superclass relationships
+        if decl.extends:
+            self.impls_by_interface.setdefault(_simple_name(decl.extends), []).append(ci)
+        for iface in decl.implements:
+            self.impls_by_interface.setdefault(_simple_name(iface), []).append(ci)
+        # Extract MyBatis @Select/@Update/@Delete/@Insert annotations on Mapper interfaces
+        mb_ann = extract_mybatis_annotation_stmts(decl, fi.filepath)
+        if mb_ann:
+            self.mybatis_stmts.update(mb_ann)
         for fld in decl.fields:
             ci.field_types[fld.name] = _simple_name(fld.type_name)
         for m in decl.methods:
@@ -259,6 +272,19 @@ class JavaProjectAnalyzer(object):
             self.methods[mi.key] = mi
         for inner in decl.inner_classes:
             self._index_class(fi, inner, "%s.%s" % (qualname, inner.name))
+
+    def _resolve_in_type(self, tname, mname, arg_count):
+        # 1) Direct class lookup
+        for c in self.classes_by_name.get(tname, ()):
+            found = self._pick_method(c, mname, arg_count)
+            if found:
+                return found
+        # 2) Interface -> Impl / Superclass -> Subclass polymorphic lookup
+        for impl_cls in self.impls_by_interface.get(tname, ()):
+            found = self._pick_method(impl_cls, mname, arg_count)
+            if found:
+                return found
+        return None
 
     def resolve_callee(self, cur_cls, callee_node, env, arg_count):
         # 1) Direct call: helper(...)
@@ -272,25 +298,38 @@ class JavaProjectAnalyzer(object):
                 if obj.name in ("this", "super"):
                     return self._pick_method(cur_cls, mname, arg_count)
                 # Static call on class name
-                if obj.name in self.classes_by_name:
-                    for c in self.classes_by_name[obj.name]:
-                        found = self._pick_method(c, mname, arg_count)
-                        if found:
-                            return found
-                # Instance call on typed local var or injected field
+                found = self._resolve_in_type(obj.name, mname, arg_count)
+                if found:
+                    return found
+                # Instance call on typed local var or injected field (including Interface -> Impl!)
                 tname = env.var_types.get(obj.name) or cur_cls.field_types.get(obj.name)
-                if tname and tname in self.classes_by_name:
-                    for c in self.classes_by_name[tname]:
-                        found = self._pick_method(c, mname, arg_count)
-                        if found:
-                            return found
+                if tname:
+                    found = self._resolve_in_type(tname, mname, arg_count)
+                    if found:
+                        return found
             elif isinstance(obj, jp.NewExpr):
                 tname = _simple_name(obj.type_name)
-                if tname in self.classes_by_name:
-                    for c in self.classes_by_name[tname]:
-                        found = self._pick_method(c, mname, arg_count)
-                        if found:
-                            return found
+                found = self._resolve_in_type(tname, mname, arg_count)
+                if found:
+                    return found
+        return None
+
+    def resolve_dto_getter_return_type(self, recv_type, getter_name):
+        """Return the declared simple return/field type of a DTO getter, if known."""
+        if not recv_type or recv_type not in self.classes_by_name:
+            return None
+        prop = getter_name[3:]
+        if not prop:
+            return None
+        field_name = prop[0].lower() + prop[1:]
+        for ci in self.classes_by_name[recv_type]:
+            # Check explicit getter method return type
+            for m in ci.decl.methods:
+                if m.name == getter_name and len(m.params) == 0 and m.return_type:
+                    return _simple_name(m.return_type)
+            # Check Lombok/POJO field type
+            if field_name in ci.field_types:
+                return ci.field_types[field_name]
         return None
 
     def _pick_method(self, cls_info, mname, arg_count):
@@ -304,6 +343,10 @@ class JavaProjectAnalyzer(object):
 
     def analyze_files(self, files, root_dir):
         self.index_files(files)
+        # Index MyBatis XML mappers alongside Java files
+        xml_stmts = collect_mybatis_xml_stmts(root_dir)
+        for k, v in xml_stmts.items():
+            self.mybatis_stmts.setdefault(k, v)
 
         # Pre-populate class field constants
         for fi in self.files:
@@ -357,6 +400,7 @@ class JavaProjectAnalyzer(object):
             "parse_errors": self.parse_errors,
             "findings": findings_list,
             "suppressed": suppressed_list,
+            "attack_surface": extract_java_attack_surface(self.files),
         }
 
     def _is_web_endpoint(self, mi):
@@ -1092,10 +1136,60 @@ class _JavaMethodInterpreter(object):
                     env.set(recv_name, res)
                 return res
 
-            # Inter-procedural project method call
+            # MyBatis Mapper XML / @Select/@Update/@Delete/@Insert call check
+            eff_recv_type = recv_type or (self.cls.field_types.get(recv_name) if recv_name else None)
+            if eff_recv_type and (eff_recv_type, mname) in self.proj.mybatis_stmts and arg_avs:
+                mb = self.proj.mybatis_stmts[(eff_recv_type, mname)]
+                combined = join(arg_avs)
+                if mb.unsafe_vars:
+                    mb_step = Step(mb.filepath, mb.line, 1, "MyBatis `${%s}` interpolation in %s.%s" % (
+                        mb.unsafe_vars[0], eff_recv_type, mname
+                    ))
+                    self._emit_sink(
+                        "JAVA-SQLI", node,
+                        "MyBatis %s.%s (${%s})" % (eff_recv_type, mname, ",".join(mb.unsafe_vars)),
+                        combined.step(mb_step),
+                        reachable=reachable,
+                    )
+                else:
+                    self._emit_sink(
+                        "JAVA-SQLI", node,
+                        "MyBatis %s.%s" % (eff_recv_type, mname),
+                        combined,
+                        reachable=reachable,
+                        position_error="MyBatis statement uses safe `#{...}` parameterized binding (no `${...}`).",
+                    )
+                return EMPTY
+
+            # Inter-procedural project method call (supports Interface -> Impl polymorphism!)
             callee_mi = self.proj.resolve_callee(self.cls, node.callee, env, len(arg_avs))
             if callee_mi is not None:
-                return self._apply_project_summary(callee_mi, node, arg_avs, reachable=reachable)
+                ret_av = self._apply_project_summary(callee_mi, node, arg_avs, reachable=reachable)
+                # If a 0-arg DTO getter returns a field of a tainted @RequestBody object, propagate taint!
+                if (not ret_av.tainted and recv_av.tainted and not arg_avs
+                        and mname.startswith("get") and len(mname) > 3 and mname[3].isupper()):
+                    ret_t = _simple_name(callee_mi.decl.return_type) or self.proj.resolve_dto_getter_return_type(eff_recv_type, mname)
+                    if ret_t in JAVA_SAFE_TYPES:
+                        return recv_av.cleanse(
+                            (ALL,), "Java DTO getter `.%s()` returns safe type `%s`" % (mname, ret_t), "type"
+                        )
+                    return recv_av.without_const().step(_step(self.fp, node, "DTO getter `.%s()`" % mname))
+                return ret_av
+
+            # DTO / POJO / Lombok setter mutation: dto.setName(tainted)
+            if mname.startswith("set") and len(mname) > 3 and mname[3].isupper() and arg_avs and recv_name:
+                merged_dto = join([recv_av] + arg_avs).without_const()
+                env.set(recv_name, merged_dto.step(_step(self.fp, node, "DTO setter `%s.%s(...)`" % (recv_name, mname))))
+                return EMPTY
+
+            # DTO / POJO / Lombok getter propagation: dto.getName() / dto.getId()
+            if mname.startswith("get") and len(mname) > 3 and mname[3].isupper() and not arg_avs and recv_av.tainted:
+                ret_t = self.proj.resolve_dto_getter_return_type(eff_recv_type, mname)
+                if ret_t in JAVA_SAFE_TYPES:
+                    return recv_av.cleanse(
+                        (ALL,), "Java DTO getter `.%s()` returns safe type `%s`" % (mname, ret_t), "type"
+                    )
+                return recv_av.without_const().step(_step(self.fp, node, "DTO getter `.%s()`" % mname))
 
             # Standard Java propagators on receiver / args
             parts = []

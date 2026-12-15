@@ -25,7 +25,7 @@ class Annotation(Node):
 
 class ClassDecl(Node):
     def __init__(self, name, kind="class", annotations=(), modifiers=(), fields=(), methods=(),
-                 inner_classes=(), line=1, col=1):
+                 inner_classes=(), extends=None, implements=(), line=1, col=1):
         super(ClassDecl, self).__init__(line, col)
         self.name = name
         self.kind = kind
@@ -34,6 +34,8 @@ class ClassDecl(Node):
         self.fields = list(fields)
         self.methods = list(methods)
         self.inner_classes = list(inner_classes)
+        self.extends = extends
+        self.implements = list(implements)
 
 class FieldDecl(Node):
     def __init__(self, type_name, name, init=None, modifiers=(), annotations=(), line=1, col=1):
@@ -608,9 +610,30 @@ class _JavaParser(object):
             params = self._parse_params()
             for p in params:
                 record_fields.append(FieldDecl(p.type_name, p.name, None, ("private", "final"), p.annotations, p.line, p.col))
-        # Skip extends / implements / permits until '{'
+        # Parse extends / implements / permits until '{'
+        extends_name = None
+        implements_names = []
         while not self.at("EOF") and not self.at_val("{"):
-            self.advance()
+            if self.match("extends"):
+                t_ext = self._parse_type_name()
+                if t_ext:
+                    if kind == "interface":
+                        implements_names.append(t_ext)
+                    else:
+                        extends_name = t_ext
+                while self.match(","):
+                    more = self._parse_type_name()
+                    if more:
+                        implements_names.append(more)
+            elif self.match("implements"):
+                while not self.at("EOF") and not self.at_val("{") and not self.at_val("permits"):
+                    t_imp = self._parse_type_name()
+                    if t_imp:
+                        implements_names.append(t_imp)
+                    if not self.match(","):
+                        break
+            else:
+                self.advance()
         fields = list(record_fields)
         methods = []
         inner = []
@@ -627,7 +650,9 @@ class _JavaParser(object):
                 if self.pos == before:
                     self.advance()
             self.match("}")
-        return ClassDecl(name, kind, anns, mods, fields, methods, inner, start.line, start.col)
+        return ClassDecl(name, kind, anns, mods, fields, methods, inner,
+                         extends=extends_name, implements=implements_names,
+                         line=start.line, col=start.col)
 
     def _skip_enum_constants(self):
         # Scan until ';' or '}' at brace depth 0, unless we immediately see a method/field

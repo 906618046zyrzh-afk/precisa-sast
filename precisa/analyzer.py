@@ -401,6 +401,7 @@ class ProjectAnalyzer(object):
         files_scanned = len(self.modules)
         files_by_language = {"python": len(self.modules)} if self.modules else {}
         all_parse_errors = list(self.parse_errors)
+        all_surface = []
 
         # Dispatch additional registered languages (Java, JavaScript/TypeScript, etc.)
         for lang, lang_files in files_by_lang.items():
@@ -417,6 +418,7 @@ class ProjectAnalyzer(object):
             if lcount:
                 files_by_language[lang] = lcount
             all_parse_errors.extend(lres.get("parse_errors", []))
+            all_surface.extend(lres.get("attack_surface", []))
             for f in lres.get("findings", []):
                 all_findings.setdefault(f.key(), f)
             for s in lres.get("suppressed", []):
@@ -435,6 +437,7 @@ class ProjectAnalyzer(object):
             "parse_errors": all_parse_errors,
             "findings": findings_list,
             "suppressed": suppressed_list,
+            "attack_surface": all_surface,
         }
 
     def _initial_func_env(self, fi, symbolic_params=True):
