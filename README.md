@@ -31,7 +31,7 @@ Instead of alerting on noisy syntactic patterns, Precisa runs cross-file fixpoin
 
 ## Key Highlights
 
-- **Zero External Dependencies**: Pure Python 3.9+ standard library. No build/compilation required, no database required, runs in air-gapped financial or enterprise environments out of the box.
+- **Zero External Dependencies**: Pure Python 3.6.8+ standard library. No build/compilation required, no database required, runs in air-gapped financial or enterprise environments out of the box.
 - **Multi-Language Engine**: Native AST & dataflow backends for **Python**, **Java** (including MyBatis XML/annotations, DTO/POJO getters, `Interface → Impl` polymorphism, XXE hardening, and on-demand JAR decompilation), **JavaScript**, and **TypeScript**.
 - **3-Tier Execution Model**: Light enough for millisecond `pre-commit`/MR gates, deep enough for adversarial IDOR & broken-auth discovery.
 - **Commercial-Grade Full-Chain Evidence, Causal Attack Chains & 3-Tier Triage**: Every finding ships with a stable SHA-256 fingerprint, **Pre-Auth vs Post-Auth** exposure classification (parsed from Spring Security / Interceptor / Shiro global whitelists), **Frontend → Gateway → Controller → Service → Mapper/XML → Sink** cross-layer lineage (Mermaid + Web UI SVG), `±4`-line highlighted context, non-weaponized **Safe Verification Contracts**, **Causal State-Graph Attack Chains** (`writes: session_auth/filesystem` → `reads`), and **3-Tier Triage** (`Confirmed` CI gate / `Needs-Review` security queue / `Suppressed`).
@@ -103,43 +103,47 @@ flowchart TD
 | **JoyChou93/java-sec-code** (Spring Boot + MyBatis) | **80 files** | **0** | < 0.25 s | **51 proven findings** across 9 categories (incl. `${}` MyBatis SQLi, 8/8 XXE with 0 FP on `/sec`, XStream, QLExpress, JDBC Attack, CORS/Auth) + **post-auth exposure tagging** |
 | **Spring PetClinic** (Healthy Spring Boot app) | **50 files** | **0** | < 0.1 s | **0 False Positives** + 0 false chains + 17 endpoints mapped |
 | **Python 3.9 Standard Library** | **498 modules** | **0** | 5.00 s | **0 False Positives**, rediscovered **CVE-2015-20107** (`mailcap.py:275`) |
-| **Precisa Self-Scan & Test Suite** | **44 files** | **0** | < 0.2 s | **0 False Positives**, **24/24** unit & integration tests passing (incl. HTML/MD & binary APK/IPA tests) |
+| **RuoYi-Vue & macrozheng/mall** (Real enterprise Spring Boot + MyBatis-Plus/RuoYi repos) | **790 Java files** | **0** | < 3.1 s | **0 High FP on RuoYi-Vue** (`@DataScope`/MyBatis-Plus filtered) · **3/3 real Highs on `mall`** (2× CORS `*+credentials` + C-end `/order/paySuccess` IDOR; admin endpoints excluded) |
+| **Precisa Self-Scan & Test Suite** | **44 files** | **0** | < 0.2 s | **0 False Positives**, **25/25** unit & integration tests passing (incl. grouped HTML/MD, enterprise 0-FP guards & binary APK/IPA tests) |
 
 ---
 
 ## Quick Start
 
 ```bash
-# 0. One-click VPS Docker deployment (mounts host /data/repos -> /workspace:ro + installs `precisa-scan`)
+# 0. Install global `precisa` command in 0.1s (no pip / no Docker needed)
+git clone https://github.com/906618046zyrzh-afk/precisa-sast.git
+cd precisa-sast && sudo bash install.sh
+
+# 1. One-word scan -> auto-generates grouped interactive HTML report (`precisa-report.html`) with live progress!
+precisa /path/to/code
+precisa /path/to/code -o report.html      # Custom HTML report path
+precisa /path/to/code -o report.md        # Markdown report with Mermaid diagrams
+precisa /path/to/app.apk                  # Android APK / iOS IPA binary audit
+precisa /path/to/code -l java             # Scan Java only
+precisa serve -p 9090                     # Launch Web Console & Async Job API
+precisa --help                            # Quick examples (`precisa scan --help` for full flags)
+
+# Optional: One-click VPS Docker deployment (mounts host /data/repos -> /workspace:ro)
 curl -fsSL https://raw.githubusercontent.com/906618046zyrzh-afk/precisa-sast/main/scripts/deploy-docker.sh | bash
 
-git clone https://github.com/906618046zyrzh-afk/precisa-sast.git
-cd precisa-sast
-
-# 1. Zero-LLM scan -> standalone interactive HTML or Markdown report (auto-detected from --out, with live stderr progress!)
-python3 -m precisa scan /path/to/repo --audit --out report.html
-python3 -m precisa scan /path/to/repo --audit --out report.md
-
 # 2. Incremental MR gate (blocks only NEW findings against baseline)
-python3 -m precisa scan /path/to/repo --baseline .precisa-baseline.json --format gitlab --out gl-sast-report.json
+precisa scan /path/to/repo --baseline .precisa-baseline.json -f gitlab -o gl-sast-report.json
 
 # 3. Direct GitLab repo scan for n8n Execute Command -> Jira Cloud workflows
-GITLAB_TOKEN="$GITLAB_TOKEN" python3 -m precisa scan \
+GITLAB_TOKEN="$GITLAB_TOKEN" precisa scan \
   --git-url "http://gitlab.local/org/service.git" --git-ref main \
-  --git-cache-dir /tmp/precisa-repos --format n8n --exit-zero
+  --git-cache-dir /tmp/precisa-repos -f n8n --exit-zero
 
 # 4. Heavy Tier-3 Deep Audit (Dual-Agent ReAct + JAR decompile + rule learning)
-PRECISA_AI_API_KEY="$AI_KEY" python3 -m precisa scan /path/to/java-repo \
-  --lang java --surface --deep-audit --deep-steps 12 \
+PRECISA_AI_API_KEY="$AI_KEY" precisa scan /path/to/java-repo \
+  -l java --surface --deep-audit --deep-steps 12 \
   --cfr-jar /path/to/cfr.jar --learn-rules corp_rules.json
 
 # 5. One-click CI generation (GitLab CI + Jenkinsfile + Git pre-commit)
-python3 -m precisa init-ci /path/to/repo --gitlab --jenkins
+precisa init-ci /path/to/repo --gitlab --jenkins
 
-# 6. Launch zero-dep Web Console & Async Job API (http://localhost:8080)
-python3 -m precisa serve --host 0.0.0.0 --port 8080 --root /path/to/repos
-
-# 7. Run benchmark & test suite
+# 6. Run 142-case benchmark & 25-test suite
 python3 benchmark/run.py
 python3 -m unittest discover -s tests -v
 ```

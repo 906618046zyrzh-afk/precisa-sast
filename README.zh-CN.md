@@ -103,43 +103,47 @@ flowchart TD
 | **JoyChou93/java-sec-code**（Spring Boot + MyBatis） | **80 文件** | **0** | < 0.25 s | **检出 51 个真漏洞**（覆盖 9 大类：MyBatis `${}`、8/8 XXE 且 `/sec` 0 误报、XStream、QLExpress、JDBC Attack、CORS/Auth）+ 自动识别全局前后台暴露面 |
 | **Spring PetClinic**（健康 Spring Boot 标杆） | **50 文件** | **0** | < 0.1 s | **0 误报** + 0 条误报利用链 + 17 个端点测绘 |
 | **Python 3.9 标准库核心模块** | **498 文件** | **0** | 5.00 s | **0 误报**，自动跨 3 层复现 **CVE-2015-20107**（`mailcap.py:275`） |
-| **Precisa 自身源码与测试集** | **44 文件** | **0** | < 0.2 s | **0 误报**，**24/24 单元测试全部通过**（含商业 HTML/MD 报告与 APK/IPA 二进制实测） |
+| **RuoYi-Vue & macrozheng/mall**（真实企业级 Spring Boot + MyBatis-Plus/RuoYi 项目） | **790 文件** | **0** | < 3.1 s | **RuoYi-Vue 0 条高危误报**（自动识别 `@DataScope`/MyBatis-Plus）· **`mall` 精准命中 3/3 真实高危**（2× CORS `*+credentials` + C 端 `/order/paySuccess` 越权，自动排除后台管理接口） |
+| **Precisa 自身源码与测试集** | **44 文件** | **0** | < 0.2 s | **0 误报**，**25/25 单元测试全部通过**（含分组交互式 HTML/MD 报告、企业零误报回归用例与 APK/IPA 二进制实测） |
 
 ---
 
 ## 快速上手与企业落地
 
 ```bash
-# 0. VPS Docker 一键傻瓜式部署（自动挂载宿主机 /data/repos -> /workspace:ro 并安装 `precisa-scan` 快捷命令）
+# 0. 0.1 秒安装全局 `precisa` 命令（纯 Python 3.6.8+ 零依赖，免 pip / 免 Docker）
+git clone https://github.com/906618046zyrzh-afk/precisa-sast.git
+cd precisa-sast && sudo bash install.sh
+
+# 1. 最简一键扫描（实时显示进度 + 自动生成按规则分组折叠的交互式 HTML 报告 precisa-report.html！）
+precisa /你的代码目录
+precisa /你的代码目录 -o report.html      # 指定 HTML 报告文件名
+precisa /你的代码目录 -o report.md        # 输出带 Mermaid 链路的 Markdown 报告
+precisa /path/to/app.apk                  # 一键审计安卓 APK / 苹果 IPA 二进制包
+precisa /你的代码目录 -l java             # 仅扫描 Java 代码
+precisa serve -p 9090                     # 启动零依赖 Web 控制台（支持自定义端口）
+precisa --help                            # 查看快捷示例（precisa scan --help 查看全部高级参数）
+
+# 可选：VPS Docker 一键傻瓜式部署（自动挂载宿主机 /data/repos -> /workspace:ro）
 curl -fsSL https://raw.githubusercontent.com/906618046zyrzh-afk/precisa-sast/main/scripts/deploy-docker.sh | bash
 
-git clone https://github.com/906618046zyrzh-afk/precisa-sast.git
-cd precisa-sast
-
-# 1. 轻量档：一键输出商业级离线交互式 HTML / Markdown 报告（根据后缀自动识别格式，终端实时显示进度！）
-python3 -m precisa scan /path/to/repo --audit --out report.html
-python3 -m precisa scan /path/to/repo --audit --out report.md
-
 # 2. 增量 MR 门禁（基于基线仅阻断新增漏洞，输出 GitLab SAST v15 报告）
-python3 -m precisa scan /path/to/repo --baseline .precisa-baseline.json --format gitlab --out gl-sast-report.json
+precisa scan /path/to/repo --baseline .precisa-baseline.json -f gitlab -o gl-sast-report.json
 
 # 3. n8n Execute Command 直扫本地 GitLab 仓库并输出 Jira 就绪 JSON
-GITLAB_TOKEN="$GITLAB_TOKEN" python3 -m precisa scan \
+GITLAB_TOKEN="$GITLAB_TOKEN" precisa scan \
   --git-url "http://gitlab.local/org/service.git" --git-ref main \
-  --git-cache-dir /tmp/precisa-repos --format n8n --exit-zero
+  --git-cache-dir /tmp/precisa-repos -f n8n --exit-zero
 
 # 4. 重量档：多轮 ReAct 双智能体深度审计 + JAR 按需反编译 + 规则自沉淀
-PRECISA_AI_API_KEY="$AI_KEY" python3 -m precisa scan /path/to/java-repo \
-  --lang java --surface --deep-audit --deep-steps 12 \
+PRECISA_AI_API_KEY="$AI_KEY" precisa scan /path/to/java-repo \
+  -l java --surface --deep-audit --deep-steps 12 \
   --cfr-jar /path/to/cfr.jar --learn-rules corp_rules.json
 
 # 5. 一键生成本地 GitLab CI / Jenkinsfile / Git pre-commit
-python3 -m precisa init-ci /path/to/repo --gitlab --jenkins
+precisa init-ci /path/to/repo --gitlab --jenkins
 
-# 6. 启动零依赖 Web 控制台 & 异步任务 API（浏览器访问 http://localhost:8080）
-python3 -m precisa serve --host 0.0.0.0 --port 8080 --root /path/to/repos
-
-# 7. 运行 130 用例多语言基准与 15 项单元测试
+# 6. 运行 142 用例多语言基准与 25 项单元测试
 python3 benchmark/run.py
 python3 -m unittest discover -s tests -v
 ```
