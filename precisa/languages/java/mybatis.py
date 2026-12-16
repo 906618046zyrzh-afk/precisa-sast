@@ -16,6 +16,20 @@ _STMT_TAG_RE = re.compile(
 _UNSAFE_INTERP_RE = re.compile(r"\$\{\s*([^}]+?)\s*\}")
 _SAFE_BIND_RE = re.compile(r"#\{\s*([^}]+?)\s*\}")
 MYBATIS_ANNOTATIONS = {"Select", "Update", "Delete", "Insert"}
+# MyBatis-Plus framework-generated wrapper segments (parameterized internally by AbstractWrapper)
+MYBATIS_SAFE_FRAMEWORK_VARS = {
+    "ew.customSqlSegment",
+    "ew.sqlSegment",
+    "ew.sqlSelect",
+    "ew.sqlSet",
+    "ew.sqlComment",
+    "ew.sqlFirst",
+    "ew.targetSql",
+}
+
+
+def _filter_unsafe_vars(raw_vars):
+    return tuple(v for v in (x.strip() for x in raw_vars) if v and v not in MYBATIS_SAFE_FRAMEWORK_VARS)
 
 
 def _line_of_offset(text, offset):
@@ -48,7 +62,7 @@ def parse_mybatis_xml_file(filepath):
     for m in _STMT_TAG_RE.finditer(cleaned):
         method_id = m.group(2).strip()
         body = m.group(3)
-        unsafe_vars = tuple(v.strip() for v in _UNSAFE_INTERP_RE.findall(body))
+        unsafe_vars = _filter_unsafe_vars(_UNSAFE_INTERP_RE.findall(body))
         safe_vars = tuple(v.strip() for v in _SAFE_BIND_RE.findall(body))
         # Point to the exact line of the first `${...}` if present, else the tag line
         first_u = _UNSAFE_INTERP_RE.search(body)
@@ -115,7 +129,7 @@ def extract_mybatis_annotation_stmts(class_decl, filepath):
             if not sql_parts:
                 continue
             sql = " ".join(sql_parts)
-            unsafe_vars = tuple(v.strip() for v in _UNSAFE_INTERP_RE.findall(sql))
+            unsafe_vars = _filter_unsafe_vars(_UNSAFE_INTERP_RE.findall(sql))
             safe_vars = tuple(v.strip() for v in _SAFE_BIND_RE.findall(sql))
             out[(mapper_simple, m.name)] = MyBatisStmt(
                 mapper_simple, m.name, filepath, ann.line, unsafe_vars, safe_vars, sql[:140]

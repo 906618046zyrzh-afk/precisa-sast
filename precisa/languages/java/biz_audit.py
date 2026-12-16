@@ -9,7 +9,16 @@ SENSITIVE_ROUTE_RE = re.compile(
     r"(?:admin|manage|role|perm|transfer|withdraw|payout|refund|audit|config|secret|internal|delete|export|user|account)",
     re.I,
 )
-ADMIN_ONLY_RE = re.compile(r"\b(?:ROLE_ADMIN|ADMIN)\b")
+ADMIN_ONLY_RE = re.compile(
+    r"\b(?:ROLE_ADMIN|ADMIN|hasPermi|hasAnyPermi|hasRole|hasAnyRoles|hasAuthority|hasAnyAuthority)\b",
+    re.I,
+)
+RBAC_ADMIN_ANNS = {"RequiresPermissions", "RequiresRoles", "SaCheckPermission", "SaCheckRole"}
+ADMIN_ROUTE_OR_PATH_RE = re.compile(
+    r"(?:^|/)(?:admin|manage|mgmt|system|sys|console|ops|backoffice|mall-admin|ruoyi-admin)(?:/|-|$)",
+    re.I,
+)
+ADMIN_CTRL_RE = re.compile(r"^(?:Admin|Manage|Sys|System|Backoffice).*Controller$|AdminController$", re.I)
 
 IDOR_PARAM_RE = re.compile(
     r"^(?:order|account|acct|user|uid|card|wallet|bill|invoice|payment|pay|tx|transfer|record|doc|file|report|customer|member|loan|contract|secret|profile|bank|msg|message)_?id$|^id$",
@@ -26,9 +35,13 @@ IDOR_SINK_METHODS = {
     "getAccount", "findAccount", "getInvoice", "getBill", "getUser", "getWallet",
 }
 OWNERSHIP_HINT_NAMES = {
-    "SecurityContextHolder", "StpUtil", "getPrincipal", "getCurrentUser", "currentUser",
-    "getCurrentMember", "currentMember", "getLoginUser", "loginUser", "getUserId", "currentUserId",
-    "getOwnerId", "ownerId", "checkOwner", "verifyOwner", "assertOwner", "belongTo",
+    "SecurityContextHolder", "SecurityUtils", "LoginHelper", "UserContext", "AuthContext",
+    "RequestContext", "CurrentUserContext", "TenantContext", "StpUtil",
+    "getPrincipal", "getCurrentUser", "currentUser", "getCurrentMember", "currentMember",
+    "getLoginUser", "loginUser", "getLoginUserId", "getUserId", "currentUserId",
+    "getDeptId", "getTenantId", "getMemberId", "getAccountId", "getOperator",
+    "getUsername", "getUserName", "getOwnerId", "ownerId",
+    "checkOwner", "verifyOwner", "assertOwner", "belongTo",
     "findByIdAndUserId", "findByIdAndOwnerId", "findByIdAndCustomerId", "getSubject",
     "andMemberIdEqualTo", "andUserIdEqualTo", "andOwnerIdEqualTo",
 }
@@ -460,14 +473,29 @@ def _audit_auth(file_infos, attack_surface, out):
                                             break
 
 
-def _audit_idor(ci, mi, http_meta, callees, out):
-    http_method, route_path, _cls_anns = http_meta
-    # Skip admin-only endpoints
+def _is_admin_or_rbac_protected(ci, mi, route_path):
+    """Return True if endpoint is an RBAC-protected or back-office admin handler."""
     for ann in list(ci.decl.annotations) + list(mi.decl.annotations):
-        if _simple(ann.name) in ("PreAuthorize", "Secured", "RolesAllowed"):
+        sn = _simple(ann.name)
+        if sn in RBAC_ADMIN_ANNS:
+            return True
+        if sn in ("PreAuthorize", "Secured", "RolesAllowed"):
             raw = " ".join(str(getattr(a, "value", "")) for a in list(ann.args) + list(ann.kwargs.values()))
             if ADMIN_ONLY_RE.search(raw):
-                return
+                return True
+    fp_norm = (ci.file_info.filepath or "").replace("\\", "/")
+    if ADMIN_ROUTE_OR_PATH_RE.search(route_path or "") or ADMIN_ROUTE_OR_PATH_RE.search(fp_norm):
+        return True
+    if ADMIN_CTRL_RE.match(ci.name or ""):
+        return True
+    return False
+
+
+def _audit_idor(ci, mi, http_meta, callees, out):
+    http_method, route_path, _cls_anns = http_meta
+    # Skip admin-only / RBAC-protected back-office endpoints
+    if _is_admin_or_rbac_protected(ci, mi, route_path):
+        return
 
     # Find client-controlled resource ID parameter
     id_params = []
@@ -557,6 +585,14 @@ def _audit_mass_assign(ci, mi, http_meta, callees, classes_by_name, out):
 
     calls, _idents, _strs, nodes = _collect_method_tokens([mi] + callees)
 
+    # Check if controller defines @InitBinder with setDisallowedFields / setAllowedFields
+    for mlist in ci.methods.values():
+        for cm in mlist:
+            if any(_simple(a.name) == "InitBinder" for a in cm.decl.annotations):
+                ib_calls, _, _, _ = _collect_method_tokens([cm])
+                if ib_calls & {"setDisallowedFields", "setAllowedFields"}:
+                    return
+
     # Check A: BeanUtils.copyProperties(src, dst) with only 2 args
     for m in [mi] + callees:
         for n in _iter_ast(m.decl.body):
@@ -564,9 +600,17 @@ def _audit_mass_assign(ci, mi, http_meta, callees, classes_by_name, out):
                 if len(n.args) == 2 and isinstance(n.args[0], jp.Ident) and isinstance(n.args[1], jp.Ident):
                     src_name, dst_name = n.args[0].name, n.args[1].name
                     if src_name in body_params or m is not mi:
+                        src_type = var_types.get(src_name)
                         dst_type = var_types.get(dst_name)
+                        src_cis = classes_by_name.get(src_type, ()) if src_type else ()
+                        src_field_lowers = None
+                        if src_cis:
+                            src_field_lowers = {f.name.lower() for sc in src_cis for f in sc.decl.fields}
                         for dst_ci in classes_by_name.get(dst_type, ()):
                             priv = _class_privileged_fields(dst_ci)
+                            if src_field_lowers is not None:
+                                # Spring BeanUtils.copyProperties only copies properties present in BOTH src and dst!
+                                priv = [f for f in priv if f.lower() in src_field_lowers]
                             if priv:
                                 fp = m.file_info.filepath
                                 s1 = Step(mi.file_info.filepath, mi.decl.line, 1, "Untrusted HTTP payload `%s` bound on `%s %s`" % (list(body_params)[0], http_method, route_path))
@@ -640,7 +684,26 @@ def _has_positivity_guard(methods_list, param_names):
     return False
 
 
-def _audit_biz_logic(ci, mi, http_meta, callees, out):
+def _has_dto_amount_validation(mi, classes_by_name):
+    """Return True if a @Valid/@Validated @RequestBody DTO validates its amount/price/quantity fields."""
+    if not classes_by_name:
+        return False
+    for p in mi.decl.params:
+        p_anns = {_simple(a.name) for a in p.annotations}
+        if not (p_anns & {"Valid", "Validated"}):
+            continue
+        ptype = _simple(p.type_name)
+        for dto_ci in classes_by_name.get(ptype, ()):
+            amt_fields = [f for f in dto_ci.decl.fields if AMOUNT_PARAM_RE.match(f.name)]
+            if amt_fields and all(
+                any(_simple(a.name) in AMOUNT_SAFE_ANN for a in getattr(f, "annotations", ()))
+                for f in amt_fields
+            ):
+                return True
+    return False
+
+
+def _audit_biz_logic(ci, mi, http_meta, callees, out, classes_by_name=None):
     http_method, route_path, _cls_anns = http_meta
     if not (FIN_OP_RE.search(route_path) or FIN_OP_RE.search(mi.name)):
         return
@@ -664,7 +727,7 @@ def _audit_biz_logic(ci, mi, http_meta, callees, out):
             if not (p_anns & AMOUNT_SAFE_ANN):
                 amt_params.append(p.name)
 
-    has_dto_amt = any(c in AMOUNT_GETTERS for c in calls)
+    has_dto_amt = any(c in AMOUNT_GETTERS for c in calls) and not _has_dto_amount_validation(mi, classes_by_name)
     if amt_params or has_dto_amt:
         check_names = set(amt_params) | {"amount", "amt", "price", "quantity", "qty", "money"}
         if not _has_positivity_guard(all_ms, check_names):
@@ -766,11 +829,19 @@ def run_java_biz_audit(file_infos, classes_by_name, attack_surface, impls_by_int
                     if http_meta is None:
                         continue
                     callees = _resolve_1hop_methods(ci, mi, classes_by_name, impls_by_interface=impls_by_interface)
+                    # Expand to 2-hop callees (Controller -> ServiceImpl -> Manager/DAO) for ownership/guard checks
+                    callees_2hop = list(callees)
+                    seen_k = {c.key for c in callees_2hop}
+                    for c1 in callees:
+                        for c2 in _resolve_1hop_methods(c1.cls, c1, classes_by_name, impls_by_interface=impls_by_interface):
+                            if c2.key not in seen_k:
+                                seen_k.add(c2.key)
+                                callees_2hop.append(c2)
                     batch = []
-                    _audit_idor(ci, mi, http_meta, callees, batch)
+                    _audit_idor(ci, mi, http_meta, callees_2hop, batch)
                     _audit_mass_assign(ci, mi, http_meta, callees, classes_by_name, batch)
-                    _audit_biz_logic(ci, mi, http_meta, callees, batch)
-                    _audit_sso_bypass(ci, mi, http_meta, callees, batch)
+                    _audit_biz_logic(ci, mi, http_meta, callees_2hop, batch, classes_by_name=classes_by_name)
+                    _audit_sso_bypass(ci, mi, http_meta, callees_2hop, batch)
                     for f in batch:
                         _emit_unique(f)
     return out

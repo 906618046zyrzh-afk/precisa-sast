@@ -33,6 +33,15 @@ def to_html_report(scan_result, active_findings=None, base_dir=None, target_labe
             fr["rel_file"] = _rel(fr.get("file"), base_dir)
         f_dicts.append(d)
 
+    sev_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "audit": 4}
+    f_dicts.sort(key=lambda fd: (
+        0 if (fd.get("entrypoint") or {}).get("exposure") == "pre_auth" else 1,
+        sev_order.get((fd.get("severity") or "medium").lower(), 3),
+        fd.get("rule_id") or "",
+        fd.get("rel_file") or "",
+        fd.get("line") or 0,
+    ))
+
     chains = list(scan_result.get("attack_chains") or [])
     needs_review = []
     for it in scan_result.get("needs_review") or []:
@@ -104,11 +113,26 @@ def to_html_report(scan_result, active_findings=None, base_dir=None, target_labe
   .kpi.info .val { color: var(--cyan); }
   .chart-box { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; margin-bottom: 18px; }
   .chart-title { font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 10px; }
-  .bar-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; font-size: 12px; }
+  .bar-row { display: flex; align-items: center; gap: 10px; margin: 4px 0; padding: 4px 6px; border-radius: 6px; font-size: 12px; cursor: pointer; transition: background .15s; }
+  .bar-row:hover { background: rgba(56,189,248,0.08); }
+  .bar-row.active { background: rgba(56,189,248,0.18); outline: 1px solid var(--cyan); }
   .bar-name { width: 155px; font-family: ui-monospace, monospace; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bar-track { flex: 1; height: 10px; background: #090E1A; border-radius: 6px; overflow: hidden; }
   .bar-fill { height: 100%; background: linear-gradient(90deg, var(--indigo), var(--cyan)); border-radius: 6px; }
   .bar-cnt { width: 40px; text-align: right; color: var(--cyan); font-weight: 600; }
+  .grp-box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 12px; overflow: hidden; }
+  .grp-hdr { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; cursor: pointer; background: #0F172A; user-select: none; }
+  .grp-hdr:hover { background: #142038; }
+  .grp-body { padding: 8px 12px 12px; border-top: 1px solid var(--border); }
+  .row-item { border: 1px solid var(--border); border-left: 3px solid var(--cyan); border-radius: 8px; margin: 6px 0; background: var(--card); }
+  .row-item.sev-critical { border-left-color: var(--red); }
+  .row-item.sev-high { border-left-color: var(--rose); }
+  .row-item.sev-medium { border-left-color: var(--amber); }
+  .row-item > summary { list-style: none; padding: 9px 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--text); font-size: 13px; }
+  .row-item > summary::-webkit-details-marker { display: none; }
+  .row-item > summary:hover { background: rgba(56,189,248,0.06); }
+  .row-detail { padding: 10px 14px 14px; border-top: 1px solid var(--border); }
+  .view-bar { display: flex; gap: 6px; align-items: center; }
   .nav { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
   .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
   .tab { background: var(--panel); color: var(--muted); border: 1px solid var(--border); padding: 7px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 500; }
@@ -163,7 +187,10 @@ def to_html_report(scan_result, active_findings=None, base_dir=None, target_labe
 <main>
   <section class="kpis" id="kpiGrid"></section>
   <section class="chart-box" id="chartBox" style="display:none">
-    <div class="chart-title">漏洞规则分布统计</div>
+    <div class="chart-title" style="display:flex;justify-content:space-between;align-items:center">
+      <span>漏洞规则分布统计（点击规则条可快速筛选）</span>
+      <button class="btn" id="clearRuleBtn" style="display:none" onclick="toggleRuleFilter('')">清除规则筛选</button>
+    </div>
     <div id="barChart"></div>
   </section>
   <div class="nav">
@@ -189,6 +216,9 @@ def to_html_report(scan_result, active_findings=None, base_dir=None, target_labe
         <option value="pre_auth">仅前台 Pre-Auth</option>
         <option value="post_auth">仅后台 Post-Auth</option>
       </select>
+      <div class="view-bar">
+        <button class="btn" id="btnViewMode" onclick="toggleViewMode()">切换视图</button>
+      </div>
     </div>
   </div>
   <div id="content"></div>
@@ -196,6 +226,45 @@ def to_html_report(scan_result, active_findings=None, base_dir=None, target_labe
 <script>
 const REPORT = """ + data_json + """;
 let curTab = "findings";
+let activeRule = "";
+let viewMode = (REPORT.findings && REPORT.findings.length > 10) ? "grouped" : "cards";
+
+function toggleRuleFilter(r){
+  activeRule = (activeRule === r) ? "" : r;
+  document.getElementById("clearRuleBtn").style.display = activeRule ? "inline-block" : "none";
+  document.querySelectorAll(".bar-row").forEach(el=>{
+    el.classList.toggle("active", el.getAttribute("data-rule") === activeRule);
+  });
+  if(curTab !== "findings"){
+    const firstTab = document.querySelector(".tab");
+    if(firstTab) setTab("findings", firstTab);
+    return;
+  }
+  render();
+}
+
+function toggleViewMode(){
+  viewMode = (viewMode === "grouped") ? "cards" : "grouped";
+  updateViewBtn();
+  render();
+}
+
+function updateViewBtn(){
+  const b = document.getElementById("btnViewMode");
+  if(b) b.textContent = (viewMode === "grouped") ? "当前：按规则分组（切详细卡片）" : "当前：详细卡片（切分组汇总）";
+}
+
+function renderFindingDetail(f){
+  const svg = (f.full_stack_chain&&f.full_stack_chain.nodes)?renderSvg(f.full_stack_chain.nodes):"";
+  const snip = (f.sink_context&&f.sink_context.snippet) || f.code || "";
+  const proofs = Object.keys(f.proof||{}).map(k=>`<span class="proof-chip">✓ ${esc(k)}</span>`).join("");
+  const stack = (f.call_stack||[]).map(fr=>`<details ${fr.role==="sink"?"open":""}><summary>#${fr.frame} [${esc(fr.role)}] ${esc(fr.rel_file||fr.file)}:${fr.line} (${esc(fr.symbol)}) — ${esc(fr.step)}</summary>${fr.context&&fr.context.snippet?`<pre class="code">${esc(fr.context.snippet)}</pre>`:""}</details>`).join("");
+  const vc = f.verification_contract && f.verification_contract.safe_request_skeleton
+    ? `<details><summary>安全验证契约（非武器化请求骨架）</summary><pre class="code">${esc(f.verification_contract.safe_request_skeleton)}</pre></details>` : "";
+  return `<div class="sub">汇点：<code>${esc(f.sink)}</code> · 污点源：<code>[${esc(f.source_kind)}] ${esc(f.source)}</code>${f.entrypoint?` · 入口：<code>${esc(f.entrypoint.http_method)} ${esc(f.entrypoint.path)}</code>`:""}</div>
+    ${svg}${snip?`<pre class="code">${esc(snip)}</pre>`:""}<div class="proof-row">${proofs}</div>${stack}${vc}
+    <div class="fix"><strong>修复建议：</strong>${esc(f.help)}</div>`;
+}
 
 function esc(s){return String(s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 
@@ -243,34 +312,57 @@ function render(){
 
   if(curTab==="findings"){
     const list = REPORT.findings.filter(f=>{
+      if(activeRule && f.rule_id!==activeRule) return false;
       if(sv && f.severity!==sv) return false;
       if(ex && ((f.entrypoint&&f.entrypoint.exposure)||"")!==ex) return false;
       if(q && !JSON.stringify(f).toLowerCase().includes(q)) return false;
       return true;
     });
     if(!list.length){ box.innerHTML='<div class="empty">当前筛选条件下无漏洞记录。</div>'; return; }
+    if(viewMode === "grouped"){
+      const groups = new Map();
+      for(const f of list){
+        if(!groups.has(f.rule_id)) groups.set(f.rule_id, []);
+        groups.get(f.rule_id).push(f);
+      }
+      box.innerHTML = Array.from(groups.entries()).map(([rid, items], gi)=>{
+        const f0 = items[0];
+        const sc = f0.severity==="critical"?"b-crit":(f0.severity==="high"?"b-high":(f0.severity==="medium"?"b-med":"b-cwe"));
+        const pa = items.filter(x=>x.entrypoint&&x.entrypoint.exposure==="pre_auth").length;
+        const paBadge = pa ? `<span class="badge b-crit">🔥 前台 ${pa}</span>` : "";
+        const rows = items.map(f=>{
+          const fsc = f.severity==="critical"?"b-crit":(f.severity==="high"?"b-high":(f.severity==="medium"?"b-med":"b-cwe"));
+          const exp = f.entrypoint && f.entrypoint.exposure;
+          const eb = exp==="pre_auth"?'<span class="badge b-crit">前台</span>':(exp==="post_auth"?'<span class="badge b-safe">后台</span>':'');
+          const epTxt = f.entrypoint ? `<code>${esc(f.entrypoint.http_method)} ${esc(f.entrypoint.path)}</code> · ` : "";
+          return `<details class="row-item sev-${esc(f.severity)}">
+            <summary>
+              <div><span class="badge ${fsc}">${esc(f.severity).toUpperCase()}</span>${eb}<code>${esc(f.rel_file)}:${f.line}</code> · ${epTxt}<span style="color:var(--muted)">${esc(f.sink)}</span></div>
+              <span class="sub" style="margin:0">点击展开详情 ▾</span>
+            </summary>
+            <div class="row-detail">${renderFindingDetail(f)}</div>
+          </details>`;
+        }).join("");
+        return `<details class="grp-box" ${gi<2?"open":""}>
+          <summary class="grp-hdr">
+            <div><span class="badge ${sc}">${esc(f0.severity).toUpperCase()}</span><span class="badge b-cwe">${esc(rid)} · ${esc(f0.cwe)}</span>${paBadge}<strong>${esc(f0.title)}</strong></div>
+            <span class="meta-pill">${items.length} 条记录</span>
+          </summary>
+          <div class="grp-body">${rows}</div>
+        </details>`;
+      }).join("");
+      return;
+    }
     box.innerHTML = list.map((f,i)=>{
       const sc = f.severity==="critical"?"b-crit":(f.severity==="high"?"b-high":(f.severity==="medium"?"b-med":"b-cwe"));
       const exp = f.entrypoint && f.entrypoint.exposure;
       const eb = exp==="pre_auth"?'<span class="badge b-crit">🔥 前台 PRE-AUTH</span>':(exp==="post_auth"?'<span class="badge b-safe">🔒 后台 POST-AUTH</span>':'');
-      const svg = (f.full_stack_chain&&f.full_stack_chain.nodes)?renderSvg(f.full_stack_chain.nodes):"";
-      const snip = (f.sink_context&&f.sink_context.snippet) || f.code || "";
-      const proofs = Object.keys(f.proof||{}).map(k=>`<span class="proof-chip">✓ ${esc(k)}</span>`).join("");
-      const stack = (f.call_stack||[]).map(fr=>`<details ${fr.role==="sink"?"open":""}><summary>#${fr.frame} [${esc(fr.role)}] ${esc(fr.rel_file||fr.file)}:${fr.line} (${esc(fr.symbol)}) — ${esc(fr.step)}</summary>${fr.context&&fr.context.snippet?`<pre class="code">${esc(fr.context.snippet)}</pre>`:""}</details>`).join("");
-      const vc = f.verification_contract && f.verification_contract.safe_request_skeleton
-        ? `<details><summary>安全验证契约（非武器化请求骨架）</summary><pre class="code">${esc(f.verification_contract.safe_request_skeleton)}</pre></details>` : "";
       return `<div class="card sev-${esc(f.severity)}">
         <div class="card-top">
           <div><span class="badge ${sc}">${esc(f.severity).toUpperCase()}</span><span class="badge b-cwe">${esc(f.rule_id)} · ${esc(f.cwe)}</span>${eb}<strong>${esc(f.title)}</strong></div>
           <span class="sub">${esc(f.rel_file)}:${f.line} · fp:${esc((f.fingerprint||"").slice(0,10))}</span>
         </div>
-        <div class="sub">汇点：<code>${esc(f.sink)}</code> · 污点源：<code>[${esc(f.source_kind)}] ${esc(f.source)}</code>${f.entrypoint?` · 入口：<code>${esc(f.entrypoint.http_method)} ${esc(f.entrypoint.path)}</code>`:""}</div>
-        ${svg}
-        ${snip?`<pre class="code">${esc(snip)}</pre>`:""}
-        <div class="proof-row">${proofs}</div>
-        ${stack}
-        ${vc}
-        <div class="fix"><strong>修复建议：</strong>${esc(f.help)}</div>
+        ${renderFindingDetail(f)}
       </div>`;
     }).join("");
   } else if(curTab==="chains"){
@@ -325,8 +417,9 @@ function render(){
   if(REPORT.rule_counts && REPORT.rule_counts.length){
     document.getElementById("chartBox").style.display = "block";
     const mx = REPORT.rule_counts[0][1] || 1;
-    document.getElementById("barChart").innerHTML = REPORT.rule_counts.map(([r,c])=>`<div class="bar-row"><div class="bar-name">${esc(r)}</div><div class="bar-track"><div class="bar-fill" style="width:${Math.max(4,Math.round(c/mx*100))}%"></div></div><div class="bar-cnt">${c}</div></div>`).join("");
+    document.getElementById("barChart").innerHTML = REPORT.rule_counts.map(([r,c])=>`<div class="bar-row" data-rule="${esc(r)}" onclick="toggleRuleFilter('${esc(r)}')"><div class="bar-name">${esc(r)}</div><div class="bar-track"><div class="bar-fill" style="width:${Math.max(4,Math.round(c/mx*100))}%"></div></div><div class="bar-cnt">${c}</div></div>`).join("");
   }
+  updateViewBtn();
   render();
 })();
 </script>

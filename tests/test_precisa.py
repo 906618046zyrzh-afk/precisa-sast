@@ -866,6 +866,7 @@ class TestPrecisaEngine(unittest.TestCase):
                     "}\n"
                     "public class AccountPatchDto {\n"
                     "    private String name;\n"
+                    "    private String role;\n"
                     "}\n"
                 )
             with open(os.path.join(td, "FinController.java"), "w", encoding="utf-8") as f:
@@ -1246,6 +1247,57 @@ class TestPrecisaEngine(unittest.TestCase):
             self.assertIn("# Precisa SAST 安全审计报告", mtxt)
             self.assertIn("JAVA-SQLI", mtxt)
             self.assertIn("```mermaid", mtxt)
+
+    def test_enterprise_zero_fp_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "SafeEnterprise.java"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.web.bind.annotation.*;\n"
+                    "import org.springframework.beans.BeanUtils;\n"
+                    "import java.math.BigDecimal;\n"
+                    "@Entity\n"
+                    "public class UserEntity { private String nickname; private String role; private BigDecimal balance; }\n"
+                    "public class SafeProfileDto { private String nickname; }\n"
+                    "public class SafeTransferReq {\n"
+                    "    @Positive\n"
+                    "    private BigDecimal amount;\n"
+                    "    public BigDecimal getAmount() { return amount; }\n"
+                    "}\n"
+                    "@RestController\n"
+                    "@RequestMapping(\"/api\")\n"
+                    "public class SafeEnterpriseCtrl {\n"
+                    "    private UserRepo userRepo;\n"
+                    "    private OrderMapper orderMapper;\n"
+                    "    @PostMapping(\"/profile\")\n"
+                    "    public Object updateProfile(@RequestBody SafeProfileDto dto) {\n"
+                    "        UserEntity u = new UserEntity();\n"
+                    "        BeanUtils.copyProperties(dto, u);\n"
+                    "        return userRepo.save(u);\n"
+                    "    }\n"
+                    "    @PostMapping(\"/transfer\")\n"
+                    "    public Object transfer(@Valid @RequestBody SafeTransferReq req) {\n"
+                    "        return userRepo.deduct(req.getAmount());\n"
+                    "    }\n"
+                    "    @PreAuthorize(\"@ss.hasPermi('system:order:edit')\")\n"
+                    "    @GetMapping(\"/orders/{orderId}\")\n"
+                    "    public Object adminOrder(@PathVariable Long orderId) {\n"
+                    "        return userRepo.findById(orderId);\n"
+                    "    }\n"
+                    "    @DataScope(deptAlias = \"d\")\n"
+                    "    @GetMapping(\"/depts\")\n"
+                    "    public Object listDepts(@RequestParam String q) {\n"
+                    "        return orderMapper.selectScoped(q);\n"
+                    "    }\n"
+                    "}\n"
+                )
+            with open(os.path.join(td, "OrderMapper.xml"), "w", encoding="utf-8") as f:
+                f.write(
+                    '<mapper namespace="com.corp.OrderMapper">\n'
+                    '  <select id="selectScoped">SELECT * FROM sys_dept d WHERE 1=1 ${ew.customSqlSegment} ${params.dataScope}</select>\n'
+                    '</mapper>\n'
+                )
+            res = ProjectAnalyzer(languages=["java"]).scan_path(td)
+            self.assertEqual(len(res["findings"]), 0, "Expected 0 FP, got: %r" % [(x.rule_id, x.sink_name) for x in res["findings"]])
 
 
 if __name__ == "__main__":
