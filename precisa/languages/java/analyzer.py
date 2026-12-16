@@ -1222,13 +1222,33 @@ class _JavaMethodInterpreter(object):
 
             # XXE sink: docBuilder.parse(x), saxParser.parse(x, h), xmlReader.parse(x), saxBuilder.build(x), saxReader.read(x), xmlInputFactory.createXMLStreamReader(x), transformer.transform(src, res)
             if mname in ("parse", "build", "read", "createXMLStreamReader", "createXMLEventReader", "transform", "unmarshal") and arg_avs:
-                is_xml_recv = (
-                    recv_type in ("DocumentBuilder", "SAXParser", "XMLReader", "XMLInputFactory",
-                                  "Transformer", "Unmarshaller", "SAXBuilder", "SAXReader", "Digester")
-                    or (recv_name and any(k in recv_name.lower() for k in ("xml", "docbuilder", "sax", "parser", "builder", "transformer", "unmarshaller", "digester")))
-                    or (isinstance(recv_node, jp.CallExpr) and isinstance(recv_node.callee, jp.MemberAccess)
-                        and recv_node.callee.attr in ("newDocumentBuilder", "newSAXParser", "newTransformer", "createXMLReader"))
-                )
+                _xml_method_types = {
+                    "parse": ("DocumentBuilder", "SAXParser", "XMLReader", "Digester", "DOMParser"),
+                    "build": ("SAXBuilder",),
+                    "read": ("SAXReader",),
+                    "createXMLStreamReader": ("XMLInputFactory",),
+                    "createXMLEventReader": ("XMLInputFactory",),
+                    "transform": ("Transformer",),
+                    "unmarshal": ("Unmarshaller",),
+                }
+                _xml_method_names = {
+                    "parse": ("xml", "docbuilder", "documentbuilder", "sax", "digester"),
+                    "build": ("saxbuilder", "xmlbuilder"),
+                    "read": ("saxreader", "xmlreader"),
+                    "createXMLStreamReader": ("xml", "xif", "inputfactory"),
+                    "createXMLEventReader": ("xml", "xif", "inputfactory"),
+                    "transform": ("xmltransformer", "xslt"),
+                    "unmarshal": ("unmarshaller", "jaxb"),
+                }
+                if recv_type:
+                    is_xml_recv = recv_type in _xml_method_types[mname]
+                else:
+                    rn_low = (recv_name or "").lower()
+                    is_xml_recv = (
+                        any(k in rn_low for k in _xml_method_names[mname])
+                        or (isinstance(recv_node, jp.CallExpr) and isinstance(recv_node.callee, jp.MemberAccess)
+                            and recv_node.callee.attr in ("newDocumentBuilder", "newSAXParser", "newTransformer", "createXMLReader", "createUnmarshaller"))
+                    )
                 if is_xml_recv:
                     is_safe = self._is_xxe_safe_receiver(recv_node, env)
                     pos_err = "XML parser hardened against DTD/external entities (XXE disabled)." if is_safe else None
