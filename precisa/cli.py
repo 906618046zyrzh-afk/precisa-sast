@@ -424,16 +424,54 @@ def cmd_serve(args):
     return 0
 
 
+def cmd_install(args):
+    """Install global `precisa` command into /usr/local/bin/precisa (or --bin-dir)."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    bin_dir = getattr(args, "bin_dir", "/usr/local/bin")
+    target = os.path.join(bin_dir, "precisa")
+    py_exe = sys.executable or "python3"
+    script = (
+        "#!/usr/bin/env bash\n"
+        "export PYTHONPATH=\"%s${PYTHONPATH:+:$PYTHONPATH}\"\n"
+        "exec \"%s\" -m precisa \"$@\"\n"
+    ) % (repo_root, py_exe)
+    try:
+        os.makedirs(bin_dir, exist_ok=True)
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        os.chmod(target, 0o755)
+    except OSError as exc:
+        sys.stderr.write("安装失败 (%s): %s\n请尝试使用 sudo 运行: sudo %s -m precisa install\n" % (target, exc, py_exe))
+        return 1
+    print("已安装全局命令: %s" % target)
+    print("现在在任意目录直接运行即可:")
+    print("  precisa /你的代码目录")
+    print("  precisa --help")
+    return 0
+
+
 def build_parser():
+    epilog = (
+        "快捷用法 (Quick Examples):\n"
+        "  precisa /path/to/code                    # 一键扫描源码/APK/IPA，自动生成 precisa-report.html\n"
+        "  precisa /path/to/code -o report.html     # 指定输出 HTML 报告路径\n"
+        "  precisa /path/to/code -o report.md       # 输出 Markdown 报告\n"
+        "  precisa /path/to/code -l java            # 仅扫描 Java 代码\n"
+        "  precisa serve -p 9090                    # 启动可视化 Web 控制台 (默认端口 8080)\n"
+        "  precisa scan --help                      # 查看全部高级参数 (GitLab/n8n/Jira/LLM)\n"
+        "  sudo python3 -m precisa install          # 安装全局 `precisa` 命令到 /usr/local/bin\n"
+    )
     ap = argparse.ArgumentParser(
         prog="precisa",
-        description="Precisa: Proof-driven multi-language SAST scanner (Python / Java / JS / TS)",
+        description="Precisa 精盾 SAST — 零误报多语言代码与移动端(APK/IPA)安全审计引擎",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     sub = ap.add_subparsers(dest="cmd")
 
-    p_scan = sub.add_parser("scan", help="Scan a file, directory, or GitLab/Git repo URL for proven vulnerabilities")
+    p_scan = sub.add_parser("scan", help="Scan a file, directory, APK/IPA, or Git repo URL")
     p_scan.add_argument("path", nargs="?", default=None,
-                        help="Target local source file or directory (omit when using --git-url)")
+                        help="Target local source file, directory, .apk or .ipa (omit when using --git-url)")
     p_scan.add_argument("--git-url", default=None,
                         help="Clone/update a local GitLab/Git repository URL directly before scanning")
     p_scan.add_argument("--git-ref", default=None,
@@ -442,13 +480,13 @@ def build_parser():
                         help="GitLab access token (or set PRECISA_GIT_TOKEN / GITLAB_TOKEN)")
     p_scan.add_argument("--git-cache-dir", default=None,
                         help="Reusable local directory to cache Git clones for fast repeated scans")
-    p_scan.add_argument("--lang", default=None,
+    p_scan.add_argument("-l", "--lang", default=None,
                         help="Comma-separated languages to scan (e.g. java, python, javascript; default: all)")
-    p_scan.add_argument("--format", default="text", choices=["text", "html", "md", "json", "n8n", "sarif", "gitlab", "junit"],
-                        help="Output format (default: text; auto-detected from --out .html/.md/.json/.sarif)")
+    p_scan.add_argument("-f", "--format", default="text", choices=["text", "html", "md", "json", "n8n", "sarif", "gitlab", "junit"],
+                        help="Output format (default: text; auto-detected from -o/--out .html/.md/.json/.sarif)")
     p_scan.add_argument("--progress", action="store_true",
                         help="Always show live scan progress stages on stderr")
-    p_scan.add_argument("--quiet", action="store_true",
+    p_scan.add_argument("-q", "--quiet", action="store_true",
                         help="Suppress stderr progress messages")
     p_scan.add_argument("--exit-zero", action="store_true",
                         help="Always exit 0 even when findings exist (recommended for n8n Execute Command nodes)")
@@ -492,7 +530,7 @@ def build_parser():
                         help="Enable audit-tier pattern checks (e.g. hardcoded secrets)")
     p_scan.add_argument("--rules", default=None,
                         help="Optional path to custom declarative JSON rules file")
-    p_scan.add_argument("--out", default=None, help="Write output to file instead of stdout")
+    p_scan.add_argument("-o", "--out", default=None, help="Write report to file (e.g. -o report.html / report.md)")
     p_scan.set_defaults(func=cmd_scan)
 
     p_watch = sub.add_parser("watch", help="Continuous file-watching security sentinel with differential alerts")
@@ -515,16 +553,32 @@ def build_parser():
 
     p_srv = sub.add_parser("serve", help="Start production Web UI & HTTP REST API server")
     p_srv.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
-    p_srv.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080)")
+    p_srv.add_argument("-p", "--port", type=int, default=8080, help="HTTP port (default: 8080)")
     p_srv.add_argument("--root", default=".", help="Allowed root directory for /api/scan/path")
     p_srv.set_defaults(func=cmd_serve)
+
+    p_inst = sub.add_parser("install", help="Install global `precisa` shortcut command into /usr/local/bin")
+    p_inst.add_argument("--bin-dir", default="/usr/local/bin", help="Target bin directory (default: /usr/local/bin)")
+    p_inst.set_defaults(func=cmd_install)
 
     return ap
 
 
+_KNOWN_SUBCMDS = {"scan", "watch", "init-ci", "serve", "install"}
+
+
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Human-friendly shorthand: `precisa /path/to/code` -> auto-routes to `scan` and generates HTML report by default
+    if raw_argv and not raw_argv[0].startswith("-") and raw_argv[0] not in _KNOWN_SUBCMDS:
+        has_out = any(a in ("-o", "--out") or a.startswith("--out=") for a in raw_argv)
+        has_fmt = any(a in ("-f", "--format") or a.startswith("--format=") for a in raw_argv)
+        raw_argv = ["scan"] + raw_argv
+        if not has_out and not has_fmt:
+            raw_argv.extend(["--out", "precisa-report.html", "--exit-zero", "--progress"])
+
     ap = build_parser()
-    args = ap.parse_args(argv)
+    args = ap.parse_args(raw_argv)
     if not getattr(args, "cmd", None):
         ap.print_help()
         return 2
