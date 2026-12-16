@@ -36,12 +36,21 @@ def shannon_entropy(s):
     return -sum((c / n) * math.log(c / n, 2) for c in counts.values())
 
 
+def _ast_str_value(node):
+    if hasattr(ast, "Constant") and isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if hasattr(ast, "Str") and isinstance(node, ast.Str):
+        return node.s
+    return None
+
+
 def scan_ast_secrets(tree, filepath):
     findings = []
     for node in ast.walk(tree):
         # 1) Known unambiguous credential signatures in string literals
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            val = node.value
+        sval = _ast_str_value(node)
+        if sval is not None:
+            val = sval
             if len(val) < 16 or PLACEHOLDER_RE.search(val):
                 continue
             for label, pat in KNOWN_SECRET_PATTERNS:
@@ -64,8 +73,8 @@ def scan_ast_secrets(tree, filepath):
                     break
 
         # 2) High-entropy assignment to secret-named variable
-        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-            val = node.value.value.strip()
+        elif isinstance(node, ast.Assign) and _ast_str_value(node.value) is not None:
+            val = _ast_str_value(node.value).strip()
             if len(val) < 20 or len(val) > 200 or " " in val or "/" in val[:4]:
                 continue
             if PLACEHOLDER_RE.search(val) or HEX_HASH_RE.match(val):

@@ -219,7 +219,7 @@ class DeepToolbox(object):
             try:
                 proc = subprocess.run(
                     ["java", "-jar", self.cfr_jar, target_jar, cname],
-                    capture_output=True, text=True, timeout=15,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=15,
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     return {
@@ -236,7 +236,7 @@ class DeepToolbox(object):
             try:
                 proc = subprocess.run(
                     ["javap", "-c", "-p", "-cp", target_jar, cname],
-                    capture_output=True, text=True, timeout=15,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=15,
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     return {

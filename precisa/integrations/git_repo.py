@@ -35,8 +35,9 @@ def _run_git(args, cwd=None, timeout=180):
         ["git"] + list(args),
         cwd=cwd,
         env=env,
-        capture_output=True,
-        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
         timeout=timeout,
     )
     if proc.returncode != 0:

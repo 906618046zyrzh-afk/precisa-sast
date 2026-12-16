@@ -160,6 +160,25 @@ class FuncInfo(object):
         return (self.mod.mod_name, self.qualname)
 
 
+_HAS_AST_CONSTANT = hasattr(ast, "Constant")
+_HAS_NAMED_EXPR = hasattr(ast, "NamedExpr")
+
+
+def _py_const(node):
+    """Return (is_const, value) across Python 3.6 - 3.13 ASTs."""
+    if _HAS_AST_CONSTANT and isinstance(node, ast.Constant):
+        return True, node.value
+    if hasattr(ast, "Str") and isinstance(node, ast.Str):
+        return True, node.s
+    if hasattr(ast, "Bytes") and isinstance(node, ast.Bytes):
+        return True, node.s
+    if hasattr(ast, "Num") and isinstance(node, ast.Num):
+        return True, node.n
+    if hasattr(ast, "NameConstant") and isinstance(node, ast.NameConstant):
+        return True, node.value
+    return False, None
+
+
 def _dotted_name(node):
     if isinstance(node, ast.Name):
         return node.id
@@ -480,7 +499,7 @@ class ProjectAnalyzer(object):
         mi = fi.mod
         node = fi.node
         env = Env(vars_map=mi.module_env)
-        args = list(node.args.posonlyargs) + list(node.args.args)
+        args = list(getattr(node.args, "posonlyargs", [])) + list(node.args.args)
         defaults = list(node.args.defaults)
         default_offset = len(args) - len(defaults)
 
@@ -744,8 +763,9 @@ class _FuncInterpreter(object):
             if isinstance(rhs_node, ast.Dict):
                 dmap = {}
                 for k_node, v_node in zip(rhs_node.keys, rhs_node.values):
-                    if isinstance(k_node, ast.Constant) and isinstance(k_node.value, (str, int)):
-                        dmap[str(k_node.value)] = self.eval_expr(v_node, env)
+                    is_c, kv = _py_const(k_node)
+                    if is_c and isinstance(kv, (str, int)):
+                        dmap[str(kv)] = self.eval_expr(v_node, env)
                 env.dicts[target.id] = dmap
             else:
                 env.dicts.pop(target.id, None)
@@ -789,11 +809,12 @@ class _FuncInterpreter(object):
         if node is None:
             return EMPTY
 
-        if isinstance(node, ast.Constant):
-            if isinstance(node.value, str):
-                return const_av(node.value)
-            if isinstance(node.value, bytes):
-                return const_av(node.value.decode("latin1", "replace"))
+        is_c, cval = _py_const(node)
+        if is_c:
+            if isinstance(cval, str):
+                return const_av(cval)
+            if isinstance(cval, bytes):
+                return const_av(cval.decode("latin1", "replace"))
             return EMPTY
 
         if isinstance(node, ast.Name):
@@ -802,7 +823,7 @@ class _FuncInterpreter(object):
         if isinstance(node, ast.Await):
             return self.eval_expr(node.value, env)
 
-        if isinstance(node, ast.NamedExpr):
+        if _HAS_NAMED_EXPR and isinstance(node, ast.NamedExpr):
             av = self.eval_expr(node.value, env)
             self._assign_target(node.target, av, node.value, env)
             return av
@@ -810,15 +831,16 @@ class _FuncInterpreter(object):
         if isinstance(node, ast.JoinedStr):
             parts = []
             for v in node.values:
-                if isinstance(v, ast.Constant) and isinstance(v.value, str):
-                    parts.append(const_av(v.value))
+                v_isc, vv = _py_const(v)
+                if v_isc and isinstance(vv, str):
+                    parts.append(const_av(vv))
                 elif isinstance(v, ast.FormattedValue):
                     pav = self.eval_expr(v.value, env)
                     fspec = ""
                     if isinstance(v.format_spec, ast.JoinedStr):
                         fspec = "".join(
-                            c.value for c in v.format_spec.values
-                            if isinstance(c, ast.Constant) and isinstance(c.value, str)
+                            _py_const(c)[1] for c in v.format_spec.values
+                            if _py_const(c)[0] and isinstance(_py_const(c)[1], str)
                         )
                     if fspec and fspec[-1] in "dfeEgGxob":
                         pav = pav.cleanse((ALL,), "numeric f-string format spec `:%s`" % fspec, "type")
@@ -880,9 +902,9 @@ class _FuncInterpreter(object):
                 dict_map = env.dicts[right_node.id]
             elif isinstance(right_node, ast.Dict):
                 dict_map = {
-                    str(k.value): self.eval_expr(v, env)
+                    str(_py_const(k)[1]): self.eval_expr(v, env)
                     for k, v in zip(right_node.keys, right_node.values)
-                    if isinstance(k, ast.Constant) and isinstance(k.value, (str, int))
+                    if _py_const(k)[0] and isinstance(_py_const(k)[1], (str, int))
                 }
             parts = []
             last = 0
@@ -986,8 +1008,9 @@ class _FuncInterpreter(object):
         n = slice_node
         if hasattr(ast, "Index") and isinstance(n, ast.Index):  # Python 3.8/3.9 compat
             n = n.value
-        if isinstance(n, ast.Constant) and isinstance(n.value, (str, int)):
-            return str(n.value)
+        is_c, kv = _py_const(n)
+        if is_c and isinstance(kv, (str, int)):
+            return str(kv)
         return None
 
     # ------------------------------------------------------------------ calls, sources, sanitizers, sinks
@@ -1110,7 +1133,7 @@ class _FuncInterpreter(object):
 
     @staticmethod
     def _bind_call_args(callee, arg_avs, kw_avs):
-        params = [a.arg for a in (list(callee.node.args.posonlyargs) + list(callee.node.args.args))]
+        params = [a.arg for a in (list(getattr(callee.node.args, "posonlyargs", [])) + list(callee.node.args.args))]
         offset = 1 if (callee.class_name and params and params[0] in ("self", "cls")) else 0
         out = [EMPTY] * len(params)
         for i, av in enumerate(arg_avs):
@@ -1288,8 +1311,9 @@ class _FuncInterpreter(object):
 
     # ------------------------------------------------------------------ control-flow & barrier guards
     def _const_bool(self, node):
-        if isinstance(node, ast.Constant):
-            return bool(node.value)
+        is_c, cv = _py_const(node)
+        if is_c:
+            return bool(cv)
         if isinstance(node, ast.Name) and node.id == "TYPE_CHECKING":
             return False
         if isinstance(node, ast.Attribute) and _dotted_name(node) == "typing.TYPE_CHECKING":
