@@ -110,6 +110,9 @@ flowchart TD
 ## Quick Start
 
 ```bash
+# 0. One-click VPS Docker deployment (mounts host /data/repos -> /workspace:ro + installs `precisa-scan`)
+curl -fsSL https://raw.githubusercontent.com/906618046zyrzh-afk/precisa-sast/main/scripts/deploy-docker.sh | bash
+
 git clone https://github.com/906618046zyrzh-afk/precisa-sast.git
 cd precisa-sast
 

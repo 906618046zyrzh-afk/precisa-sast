@@ -110,6 +110,9 @@ flowchart TD
 ## 快速上手与企业落地
 
 ```bash
+# 0. VPS Docker 一键傻瓜式部署（自动挂载宿主机 /data/repos -> /workspace:ro 并安装 `precisa-scan` 快捷命令）
+curl -fsSL https://raw.githubusercontent.com/906618046zyrzh-afk/precisa-sast/main/scripts/deploy-docker.sh | bash
+
 git clone https://github.com/906618046zyrzh-afk/precisa-sast.git
 cd precisa-sast
 
