@@ -1,0 +1,121 @@
+"""Mobile AppSec Rules (Android APK/AAB/Java/Kotlin & iOS IPA/Mach-O/Plist/Swift/ObjC)."""
+from precisa.rules import register_rules
+
+MOBILE_RULES = {
+    # ---- Android Rules ----
+    "MOB-AND-DEBUG": dict(
+        name="AndroidDebuggableApp",
+        title="Android application is debuggable (android:debuggable=true)",
+        cwe="CWE-489",
+        severity="high",
+        desc="The AndroidManifest enables android:debuggable='true', allowing attackers with ADB access to attach a debugger, dump memory, and bypass runtime protections.",
+        help="Remove android:debuggable='true' from AndroidManifest.xml and ensure release builds set debuggable=false.",
+    ),
+    "MOB-AND-BACKUP": dict(
+        name="AndroidAllowBackup",
+        title="Android application allows ADB backup (android:allowBackup=true)",
+        cwe="CWE-530",
+        severity="medium",
+        desc="android:allowBackup='true' without strict dataExtractionRules allows extracting private app databases, SharedPreferences, and session tokens via adb backup.",
+        help="Set android:allowBackup='false' or configure strict android:dataExtractionRules / android:fullBackupContent exclusions.",
+    ),
+    "MOB-AND-CLEARTEXT": dict(
+        name="AndroidCleartextOrUserCA",
+        title="Android cleartext HTTP traffic or user-installed CA trust enabled",
+        cwe="CWE-319",
+        severity="high",
+        desc="Application permits unencrypted HTTP traffic (usesCleartextTraffic='true') or trusts user-installed CA certificates in network_security_config.xml, enabling MITM interception.",
+        help="Set android:usesCleartextTraffic='false', remove <certificates src='user'/> from release network_security_config.xml, and enforce TLS 1.2+ with certificate pinning.",
+    ),
+    "MOB-AND-EXPORTED": dict(
+        name="AndroidExportedComponentNoPermission",
+        title="Android exported component lacks permission protection",
+        cwe="CWE-926",
+        severity="high",
+        desc="An exported Activity, Service, BroadcastReceiver, or ContentProvider is accessible to any third-party app on the device without android:permission protection.",
+        help="Set android:exported='false' for internal components or enforce a signature-level android:permission / readPermission / writePermission.",
+    ),
+    "MOB-AND-WEBVIEW": dict(
+        name="AndroidUnsafeWebView",
+        title="Android insecure WebView configuration or JS bridge exposure",
+        cwe="CWE-749",
+        severity="high",
+        desc="WebView enables JavaScript with addJavascriptInterface, universal/file URL access, or loads untrusted Intent URLs without host allowlist.",
+        help="Disable setAllowFileAccessFromFileURLs/setAllowUniversalAccessFromFileURLs, validate URLs against a strict HTTPS allowlist, and avoid exposing privileged JS bridges to untrusted origins.",
+    ),
+    "MOB-AND-SSL": dict(
+        name="AndroidBrokenTlsVerification",
+        title="Android TLS/SSL certificate or hostname verification bypassed",
+        cwe="CWE-295",
+        severity="critical",
+        desc="Custom TrustManager, HostnameVerifier, or WebViewClient.onReceivedSslError unconditionally accepts untrusted/invalid TLS certificates (handler.proceed() / empty checkServerTrusted).",
+        help="Remove empty X509TrustManager/allow-all HostnameVerifier implementations and call handler.cancel() in onReceivedSslError.",
+    ),
+    "MOB-AND-BINARY": dict(
+        name="AndroidBinaryOrCryptoWeakness",
+        title="Android APK signing, native ELF hardening, or weak crypto/storage flaw",
+        cwe="CWE-693",
+        severity="high",
+        desc="Detected v1-only APK signature (Janus CVE-2017-13156), native .so ELF missing PIE/NX/RELRO, weak AES-ECB/DES cipher, MODE_WORLD_READABLE, or hardcoded credentials in DEX/resources.",
+        help="Sign APKs with APK Signature Scheme v2/v3, compile native libraries with -fPIE -Wl,-z,relro,-z,now -z noexecstack, use AES-GCM, and store secrets outside the APK.",
+    ),
+    # ---- iOS Rules ----
+    "MOB-IOS-ATS": dict(
+        name="IosInsecureAppTransportSecurity",
+        title="iOS App Transport Security (ATS) weakened or disabled",
+        cwe="CWE-319",
+        severity="high",
+        desc="Info.plist disables ATS (NSAllowsArbitraryLoads=true) or allows insecure HTTP loads, exposing financial/session traffic to network MITM attacks.",
+        help="Remove NSAllowsArbitraryLoads and NSExceptionAllowsInsecureHTTPLoads from Info.plist and enforce HTTPS (TLS 1.2+).",
+    ),
+    "MOB-IOS-ENTITLEMENTS": dict(
+        name="IosDebuggableOrFileSharingEnabled",
+        title="iOS debuggable entitlements (get-task-allow) or iTunes file sharing exposed",
+        cwe="CWE-489",
+        severity="high",
+        desc="The IPA carries get-task-allow=true in embedded.mobileprovision (allowing debugger attachment) or enables UIFileSharingEnabled=true exposing app Documents directory.",
+        help="Sign release IPAs with a Distribution profile (get-task-allow=false) and set UIFileSharingEnabled=false unless intentionally required.",
+    ),
+    "MOB-IOS-SSL": dict(
+        name="IosBrokenTlsVerification",
+        title="iOS TLS/SSL certificate validation bypassed",
+        cwe="CWE-295",
+        severity="critical",
+        desc="URLSession/AFNetworking/Alamofire delegate unconditionally accepts untrusted server certificates (allowInvalidCertificates=true, validatesDomainName=false, or ServerTrustPolicy.disableEvaluation).",
+        help="Remove certificate verification bypasses and enforce strict TLS validation with public-key/certificate pinning.",
+    ),
+    "MOB-IOS-STORAGE": dict(
+        name="IosInsecureDataStorage",
+        title="iOS sensitive data stored insecurely (UserDefaults / weak Keychain / no file protection)",
+        cwe="CWE-312",
+        severity="high",
+        desc="Sensitive credentials/tokens are stored in plaintext UserDefaults/NSUserDefaults, Keychain with kSecAttrAccessibleAlways, or files with NSFileProtectionNone.",
+        help="Store secrets in iOS Keychain using kSecAttrAccessibleWhenUnlockedThisDeviceOnly and protect sensitive files with NSFileProtectionComplete.",
+    ),
+    "MOB-IOS-WEBVIEW": dict(
+        name="IosUnsafeWebView",
+        title="iOS deprecated UIWebView or insecure WKWebView configuration",
+        cwe="CWE-749",
+        severity="high",
+        desc="App uses deprecated UIWebView (removed/insecure) or configures WKWebView with allowFileAccessFromFileURLs / untrusted JavaScript evaluation.",
+        help="Migrate all UIWebView instances to WKWebView, disable file URL cross-origin access, and validate all URLs loaded into WKWebView.",
+    ),
+    "MOB-IOS-URL-HIJACK": dict(
+        name="IosDeepLinkOrUrlSchemeRisk",
+        title="iOS deep-link / custom URL scheme lacks host or parameter validation",
+        cwe="CWE-939",
+        severity="medium",
+        desc="App handles custom URL schemes (openURL/openURLContexts) and passes URL query parameters directly to WebView or network requests without strict host/scheme validation.",
+        help="Prefer Apple Universal Links (Associated Domains) over custom URL schemes and strictly validate host, path, and parameters before routing.",
+    ),
+    "MOB-IOS-BINARY": dict(
+        name="IosMachOBinaryOrCryptoWeakness",
+        title="iOS Mach-O binary hardening or weak cryptography issue",
+        cwe="CWE-693",
+        severity="high",
+        desc="Mach-O executable lacks PIE (ASLR), allows stack execution, lacks stack canaries/ARC, references unsafe C APIs (gets/strcpy), or uses weak ECB/DES/MD5 crypto.",
+        help="Enable PIE (-fPIE), ARC (-fobjc-arc), stack protector (-fstack-protector-all), replace unsafe C string functions, and use AES-GCM / SHA-256.",
+    ),
+}
+
+register_rules(MOBILE_RULES)

@@ -134,8 +134,13 @@ class SuppressedFinding(object):
 
 
 def get_source_line(filepath, lineno):
-    line = linecache.getline(filepath, lineno)
-    return line.strip() if line else ""
+    if not filepath or "!" in str(filepath) or str(filepath).lower().endswith((".apk", ".aab", ".ipa", ".jar", ".war", ".dex", ".so", ".zip")):
+        return ""
+    try:
+        line = linecache.getline(filepath, lineno)
+        return line.strip() if line else ""
+    except Exception:
+        return ""
 
 
 def verify_candidate(rule_id, file, line, col, sink_name, target_av, reachable=True,

@@ -1,7 +1,7 @@
 FROM python:3.11-slim
 
 LABEL org.opencontainers.image.title="Precisa SAST" \
-      org.opencontainers.image.description="Proof-driven near-zero-FP Python SAST engine & Web Console"
+      org.opencontainers.image.description="Proof-driven near-zero-FP Multi-Language & Mobile (APK/IPA) SAST engine & Web Console"
 
 WORKDIR /opt/precisa
 

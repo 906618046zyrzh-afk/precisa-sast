@@ -1049,6 +1049,170 @@ class TestPrecisaEngine(unittest.TestCase):
             self.assertEqual(len(rep["inconclusive"]), 1)
             self.assertIn("does not exist", rep["inconclusive"][0]["hallucination_guard"])
 
+    def test_android_apk_and_source_mobile_audit(self):
+        import struct
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Synthesize a realistic vulnerable APK (Manifest + network_security + v1-only sig + DEX + ELF64)
+            apk_path = os.path.join(td, "finpay-debug.apk")
+            manifest_xml = (
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.fin.pay">\n'
+                '  <uses-permission android:name="android.permission.INTERNET"/>\n'
+                '  <application android:debuggable="true" android:allowBackup="true" android:usesCleartextTraffic="true">\n'
+                '    <activity android:name=".MainActivity" android:exported="true">\n'
+                '      <intent-filter>\n'
+                '        <action android:name="android.intent.action.MAIN"/>\n'
+                '        <category android:name="android.intent.category.LAUNCHER"/>\n'
+                '      </intent-filter>\n'
+                '    </activity>\n'
+                '    <activity android:name=".TransferDeepLinkActivity" android:exported="true"/>\n'
+                '    <provider android:name=".VaultProvider" android:exported="true" android:grantUriPermissions="true"/>\n'
+                '  </application>\n'
+                '</manifest>\n'
+            ).encode("utf-8")
+            nsc_xml = (
+                '<network-security-config><base-config cleartextTrafficPermitted="true">'
+                '<trust-anchors><certificates src="user"/></trust-anchors>'
+                '</base-config></network-security-config>'
+            ).encode("utf-8")
+            # Minimal valid DEX header with 2 strings in string pool
+            s0 = b"\x24setAllowUniversalAccessFromFileURLs\x00"
+            s1 = b"\x14AES/ECB/PKCS5Padding\x00"
+            str_ids_off = 112
+            s0_off = str_ids_off + 8
+            s1_off = s0_off + len(s0)
+            dex = bytearray(b"dex\n035\x00" + b"\x00" * (str_ids_off - 8))
+            struct.pack_into("<II", dex, 56, 2, str_ids_off)
+            dex += struct.pack("<II", s0_off, s1_off) + s0 + s1
+            # Minimal ELF64 non-PIE (e_type=2) with executable PT_GNU_STACK (PF_X=1)
+            elf = bytearray(64 + 56)
+            elf[0:4] = b"\x7fELF"
+            elf[4] = 2  # 64-bit
+            elf[5] = 1  # LE
+            struct.pack_into("<H", elf, 16, 2)   # ET_EXEC (non-PIE)
+            struct.pack_into("<Q", elf, 32, 64)  # e_phoff
+            struct.pack_into("<HH", elf, 54, 56, 1)  # phentsize=56, phnum=1
+            struct.pack_into("<II", elf, 64, 0x6474E551, 0x7)  # PT_GNU_STACK with PF_X=1
+
+            with zipfile.ZipFile(apk_path, "w") as zf:
+                zf.writestr("AndroidManifest.xml", manifest_xml)
+                zf.writestr("res/xml/network_security_config.xml", nsc_xml)
+                zf.writestr("META-INF/CERT.RSA", b"dummy-v1-cert")
+                zf.writestr("classes.dex", bytes(dex))
+                zf.writestr("lib/arm64-v8a/libcrypto_native.so", bytes(elf))
+
+            res = ProjectAnalyzer().scan_path(apk_path)
+            rules = {f.rule_id for f in res["findings"]}
+            self.assertIn("MOB-AND-DEBUG", rules)
+            self.assertIn("MOB-AND-BACKUP", rules)
+            self.assertIn("MOB-AND-CLEARTEXT", rules)
+            self.assertIn("MOB-AND-EXPORTED", rules)
+            self.assertIn("MOB-AND-WEBVIEW", rules)
+            self.assertIn("MOB-AND-BINARY", rules)
+            self.assertEqual(res["mobile_meta"]["android"]["package"], "com.fin.pay")
+
+            # 2) Android Kotlin source SSL/WebView checks vs hardened Android manifest (0-FP)
+            src_dir = os.path.join(td, "android_src")
+            os.makedirs(src_dir)
+            with open(os.path.join(src_dir, "PayWebView.kt"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import android.webkit.*\n"
+                    "class PayWebView : WebViewClient() {\n"
+                    "    fun setup(wv: WebView) {\n"
+                    "        wv.settings.javaScriptEnabled = true\n"
+                    "        wv.addJavascriptInterface(this, \"PayBridge\")\n"
+                    "    }\n"
+                    "    override fun onReceivedSslError(v: WebView, handler: SslErrorHandler, e: SslError) {\n"
+                    "        handler.proceed()\n"
+                    "    }\n"
+                    "}\n"
+                )
+            res_kt = ProjectAnalyzer().scan_path(src_dir)
+            kt_rules = {f.rule_id for f in res_kt["findings"]}
+            self.assertIn("MOB-AND-SSL", kt_rules)
+            self.assertIn("MOB-AND-WEBVIEW", kt_rules)
+
+            safe_dir = os.path.join(td, "android_safe")
+            os.makedirs(safe_dir)
+            with open(os.path.join(safe_dir, "AndroidManifest.xml"), "w", encoding="utf-8") as f:
+                f.write(
+                    '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.fin.safe">'
+                    '<application android:debuggable="false" android:allowBackup="false" android:usesCleartextTraffic="false">'
+                    '<activity android:name=".InternalActivity" android:exported="false"/>'
+                    '</application></manifest>'
+                )
+            self.assertEqual(len(ProjectAnalyzer().scan_path(safe_dir)["findings"]), 0)
+
+    def test_ios_ipa_macho_plist_and_swift_mobile_audit(self):
+        import plistlib
+        import struct
+
+        with tempfile.TemporaryDirectory() as td:
+            ipa_path = os.path.join(td, "FinPay.ipa")
+            info_plist = plistlib.dumps({
+                "CFBundleIdentifier": "com.fin.iospay",
+                "CFBundleShortVersionString": "2.1.0",
+                "CFBundleExecutable": "FinPay",
+                "UIFileSharingEnabled": True,
+                "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True},
+                "CFBundleURLTypes": [{"CFBundleURLSchemes": ["finpay"]}],
+            }, fmt=plistlib.FMT_BINARY)
+            prov_plist = b"CMS-HEADER" + plistlib.dumps({
+                "Entitlements": {"get-task-allow": True}
+            }, fmt=plistlib.FMT_XML) + b"CMS-TRAILER"
+            # 64-bit Mach-O MH_EXECUTE without MH_PIE, with MH_ALLOW_STACK_EXECUTION, UIWebView & _gets
+            macho = bytearray(struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 0, 0, 0x20000, 0))
+            macho += b"\x00_OBJC_CLASS_$_UIWebView\x00_gets\x00"
+
+            with zipfile.ZipFile(ipa_path, "w") as zf:
+                zf.writestr("Payload/FinPay.app/Info.plist", info_plist)
+                zf.writestr("Payload/FinPay.app/embedded.mobileprovision", prov_plist)
+                zf.writestr("Payload/FinPay.app/FinPay", bytes(macho))
+
+            res = ProjectAnalyzer().scan_path(ipa_path)
+            rules = {f.rule_id for f in res["findings"]}
+            self.assertIn("MOB-IOS-ATS", rules)
+            self.assertIn("MOB-IOS-ENTITLEMENTS", rules)
+            self.assertIn("MOB-IOS-WEBVIEW", rules)
+            self.assertIn("MOB-IOS-BINARY", rules)
+            self.assertEqual(res["mobile_meta"]["ios"]["bundle_id"], "com.fin.iospay")
+
+            # Swift source audit (SSL bypass + UserDefaults secret + Keychain Always + Deep-Link hijack)
+            swift_dir = os.path.join(td, "ios_src")
+            os.makedirs(swift_dir)
+            with open(os.path.join(swift_dir, "AppDelegate.swift"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import UIKit\n"
+                    "class AppDelegate {\n"
+                    "    func save(pwd: String) {\n"
+                    "        UserDefaults.standard.set(pwd, forKey: \"user_password\")\n"
+                    "        let attr = kSecAttrAccessibleAlways\n"
+                    "    }\n"
+                    "    func net() { let p = ServerTrustPolicy.disableEvaluation }\n"
+                    "    func application(_ app: UIApplication, open url: URL, options: [String: Any]) -> Bool {\n"
+                    "        webView.load(URLRequest(url: url))\n"
+                    "        return true\n"
+                    "    }\n"
+                    "}\n"
+                )
+            res_sw = ProjectAnalyzer().scan_path(swift_dir)
+            sw_rules = {f.rule_id for f in res_sw["findings"]}
+            self.assertIn("MOB-IOS-SSL", sw_rules)
+            self.assertIn("MOB-IOS-STORAGE", sw_rules)
+            self.assertIn("MOB-IOS-URL-HIJACK", sw_rules)
+
+            # Hardened iOS Info.plist -> 0 FP
+            safe_ios = os.path.join(td, "ios_safe")
+            os.makedirs(safe_ios)
+            with open(os.path.join(safe_ios, "Info.plist"), "wb") as f:
+                f.write(plistlib.dumps({
+                    "CFBundleIdentifier": "com.fin.safe",
+                    "UIFileSharingEnabled": False,
+                    "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": False},
+                }, fmt=plistlib.FMT_XML))
+            self.assertEqual(len(ProjectAnalyzer().scan_path(safe_ios)["findings"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

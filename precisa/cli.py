@@ -298,6 +298,7 @@ def cmd_scan(args):
                 "findings": [f.to_dict() for f in active_findings],
                 "attack_chains": res.get("attack_chains", []),
                 "needs_review": res.get("needs_review", []),
+                "mobile_meta": res.get("mobile_meta", {}),
             }
             if diff is not None:
                 payload["baseline_diff"] = {

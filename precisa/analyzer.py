@@ -19,6 +19,7 @@ from precisa.languages import (
     collect_source_files,
     get_language_backend,
 )
+from precisa.mobile import scan_android_path, scan_ios_path
 from precisa.proof import SQL_KEYWORD_RE, verify_candidate
 from precisa.rules import (
     ARG_METHODS,
@@ -427,6 +428,30 @@ class ProjectAnalyzer(object):
             for s in lres.get("suppressed", []):
                 all_suppressed.setdefault(s.key(), s)
 
+        # Dispatch mobile binary & source auditors (Android APK/AAB/Kotlin + iOS IPA/Mach-O/Swift/ObjC)
+        mobile_meta = {}
+        lang_filter = {l.lower() for l in (self.languages or [])}
+        run_android = (not lang_filter) or bool(lang_filter & {"android", "apk", "mobile"})
+        run_ios = (not lang_filter) or bool(lang_filter & {"ios", "ipa", "swift", "objc", "mobile"})
+        if run_android:
+            ares = scan_android_path(target_path, audit=self.audit)
+            if ares["files_scanned"]:
+                files_scanned += ares["files_scanned"]
+                files_by_language["android"] = files_by_language.get("android", 0) + ares["files_scanned"]
+            for f in ares["findings"]:
+                all_findings.setdefault(f.key(), f)
+            if ares.get("mobile_meta"):
+                mobile_meta["android"] = ares["mobile_meta"]
+        if run_ios:
+            ires = scan_ios_path(target_path, audit=self.audit)
+            if ires["files_scanned"]:
+                files_scanned += ires["files_scanned"]
+                files_by_language["ios"] = files_by_language.get("ios", 0) + ires["files_scanned"]
+            for f in ires["findings"]:
+                all_findings.setdefault(f.key(), f)
+            if ires.get("mobile_meta"):
+                mobile_meta["ios"] = ires["mobile_meta"]
+
         findings_list = sorted(all_findings.values(), key=lambda x: (x.file, x.line, x.col, x.rule_id))
         for f in findings_list:
             enrich_finding_evidence(f, attack_surface=all_surface, base_dir=root_dir)
@@ -447,6 +472,8 @@ class ProjectAnalyzer(object):
         result["fullstack_topology"] = build_fullstack_topology(root_dir, result)
         result["attack_chains"] = mine_attack_chains(result)
         result["needs_review"] = build_needs_review_queue(result)
+        if mobile_meta:
+            result["mobile_meta"] = mobile_meta
         return result
 
     def _initial_func_env(self, fi, symbolic_params=True):

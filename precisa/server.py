@@ -269,6 +269,7 @@ def make_handler(scan_root):
                         "fullstack_topology": res.get("fullstack_topology", {}),
                         "attack_chains": res.get("attack_chains", []),
                         "needs_review": res.get("needs_review", []),
+                        "mobile_meta": res.get("mobile_meta", {}),
                         "ai_review": ai_rep,
                         "deep_audit": deep_rep,
                         "sarif": to_sarif(res["findings"], base_dir=base),

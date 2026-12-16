@@ -77,8 +77,10 @@ flowchart TD
 | **Java** | `.java`, MyBatis `.xml` | 15 | Spring MVC/Boot, Servlet, JAX-RS, JDBC, `JdbcTemplate`, JPA, **Private SDK SQL Wrapper Auto-Discovery**, **MyBatis `${}` vs `#{}`**, **DTO/Lombok getters**, **`Interface → Impl` & inner-class resolution**, XXE hardening, SpEL/SnakeYAML/Jackson, **Global Whitelist Pre-Auth/Post-Auth Modeling**, **Auth/CORS/JWT/Filter-URI (`JAVA-AUTH`)**, **SSO Auto-Login Bypass (`JAVA-SSO-BYPASS`)**, **IDOR (`JAVA-IDOR`)**, **Mass Assignment (`JAVA-MASS-ASSIGN`)**, **Financial Logic & TOCTOU (`JAVA-BIZ-LOGIC`)**, CFR/`javap` JAR decompilation |
 | **Python** | `.py` | 9 | Flask, Django, FastAPI, SQLAlchemy, Jinja2, YAML, Pickle, `subprocess`, tuple-element-sensitive inter-procedural summaries |
 | **JavaScript / TypeScript** | `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs` | 9 | Express, Koa, Fastify, Node `child_process`/`fs`/`axios`/`fetch`, EJS/Pug, DOM `innerHTML`, template literals, destructuring, TS safe primitive annotations |
+| **Android (APK / AAB / Source)** | `.apk`, `.aab`, `AndroidManifest.xml`, `.kt`, `.java` | 7 | Pure-Python **AXML binary manifest parser**, **DEX string pool**, **ELF32/64 `.so` PIE/NX/RELRO**, v1-only Janus signing (`CVE-2017-13156`), `network_security_config` user CA/cleartext, Exported Components/ContentProvider, WebView JS Bridge, broken `X509TrustManager`/`onReceivedSslError`, optional `jadx` decompile |
+| **iOS (IPA / Mach-O / Source)** | `.ipa`, `Info.plist`, `.swift`, `.m`, `.mm` | 7 | Pure-Python **binary/XML `Info.plist` & `embedded.mobileprovision`** (`get-task-allow`, ATS, `UIFileSharingEnabled`), **Mach-O 32/64/Fat** (`MH_PIE`, `MH_ALLOW_STACK_EXECUTION`, `UIWebView`, unsafe C APIs), Swift/ObjC TLS bypass, `UserDefaults`/Keychain storage, Deep-Link URL hijack |
 
-**33 Built-In Rules**: SQL Injection incl. private SDK wrappers (`CWE-89`), Command Injection (`CWE-78`), Code/Expression Injection (`CWE-94`/`CWE-95`), Unsafe Deserialization (`CWE-502`), XXE (`CWE-611`), Path Traversal (`CWE-22`), SSRF (`CWE-918`), SSTI (`CWE-1336`), XSS (`CWE-79`), Missing Auth / Filter URI Bypass / CORS / JWT (`CWE-306`/`CWE-942`/`CWE-347`), SSO Auto-Login Bypass (`CWE-287`), IDOR (`CWE-639`), Mass Assignment (`CWE-915`), Financial Business Logic & TOCTOU (`CWE-840`/`CWE-362`), and opt-in Audit Secrets (`CWE-798` via `--audit`).
+**47 Built-In Rules** (33 Backend/Web + 14 Mobile): SQL Injection incl. private SDK wrappers (`CWE-89`), Command Injection (`CWE-78`), Code/Expression Injection (`CWE-94`/`CWE-95`), Unsafe Deserialization (`CWE-502`), XXE (`CWE-611`), Path Traversal (`CWE-22`), SSRF (`CWE-918`), SSTI (`CWE-1336`), XSS (`CWE-79`), Missing Auth / Filter URI Bypass / CORS / JWT (`CWE-306`/`CWE-942`/`CWE-347`), SSO Auto-Login Bypass (`CWE-287`), IDOR (`CWE-639`), Mass Assignment (`CWE-915`), Financial Business Logic & TOCTOU (`CWE-840`/`CWE-362`), Android APK/AXML/DEX/ELF & iOS IPA/Mach-O/ATS/Keychain/WebView/TLS (`MOB-AND-*`, `MOB-IOS-*`), and opt-in Audit Secrets (`CWE-798`).
 
 ---
 
@@ -101,7 +103,7 @@ flowchart TD
 | **JoyChou93/java-sec-code** (Spring Boot + MyBatis) | **80 files** | **0** | < 0.25 s | **51 proven findings** across 9 categories (incl. `${}` MyBatis SQLi, 8/8 XXE with 0 FP on `/sec`, XStream, QLExpress, JDBC Attack, CORS/Auth) + **post-auth exposure tagging** |
 | **Spring PetClinic** (Healthy Spring Boot app) | **50 files** | **0** | < 0.1 s | **0 False Positives** + 0 false chains + 17 endpoints mapped |
 | **Python 3.9 Standard Library** | **498 modules** | **0** | 5.00 s | **0 False Positives**, rediscovered **CVE-2015-20107** (`mailcap.py:275`) |
-| **Precisa Self-Scan & Test Suite** | **38 files** | **0** | < 0.2 s | **0 False Positives**, **21/21** unit & integration tests passing |
+| **Precisa Self-Scan & Test Suite** | **42 files** | **0** | < 0.2 s | **0 False Positives**, **23/23** unit & integration tests passing (incl. binary APK/IPA tests) |
 
 ---
 

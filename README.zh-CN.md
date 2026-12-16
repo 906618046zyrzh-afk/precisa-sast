@@ -77,8 +77,10 @@ flowchart TD
 | **Java** | `.java`、MyBatis `.xml` | 15 类 | Spring MVC/Boot、Servlet、JAX-RS、JDBC、`JdbcTemplate`、JPA、**私有业务 SQL 封装语义自发现**、**MyBatis `${}` vs `#{}`**、**DTO/Lombok**、**`Interface → Impl` 与内部类局部解析**、XXE/SpEL/SnakeYAML/Jackson、**全局白名单前后台定级**、**鉴权/Filter URI 绕过/CORS/JWT（`JAVA-AUTH`）**、**SSO 任意登录绕过（`JAVA-SSO-BYPASS`）**、**越权 IDOR（`JAVA-IDOR`）**、**批量赋值提权（`JAVA-MASS-ASSIGN`）**、**金融逻辑与 TOCTOU（`JAVA-BIZ-LOGIC`）**、CFR/`javap` JAR 反编译 |
 | **Python** | `.py` | 9 类 | Flask、Django、FastAPI、SQLAlchemy、Jinja2、YAML、Pickle、`subprocess`，含元组元素敏感跨模块函数摘要 |
 | **JavaScript / TypeScript** | `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs` | 9 类 | Express、Koa、Fastify、Node `child_process`/`fs`/`axios`/`fetch`、EJS/Pug、DOM `innerHTML`、模板字符串与解构、TS 安全原语类型 |
+| **Android（APK / AAB / 源码）** | `.apk`, `.aab`, `AndroidManifest.xml`, `.kt`, `.java` | 7 类 | 纯 Python **AXML 二进制清单解析**、**DEX 字符串池**、**ELF32/64 `.so` PIE/NX/RELRO 检测**、v1 签名 Janus 漏洞（`CVE-2017-13156`）、`network_security_config` 明文与用户 CA 信任、导出组件/ContentProvider 越权、WebView JS Bridge、破损 `X509TrustManager`/`onReceivedSslError`、可选 `jadx` 反编译 |
+| **iOS（IPA / Mach-O / 源码）** | `.ipa`, `Info.plist`, `.swift`, `.m`, `.mm` | 7 类 | 纯 Python **二进制/XML `Info.plist` 与 `embedded.mobileprovision` 解析**（`get-task-allow`、ATS 弱化、`UIFileSharingEnabled`）、**Mach-O 32/64/Fat**（`MH_PIE`、栈执行、`UIWebView`、不安全 C API）、Swift/ObjC TLS 绕过、`UserDefaults`/Keychain 弱存储、Deep-Link 劫持 |
 
-**内置 33 条高置信度规则**：SQL 注入含私有 SDK 封装自发现（CWE-89）、OS 命令注入（CWE-78）、代码/表达式注入（CWE-94/95）、不安全反序列化（CWE-502）、XXE（CWE-611）、路径穿越（CWE-22）、SSRF（CWE-918）、SSTI（CWE-1336）、XSS（CWE-79）、缺失鉴权/Filter URI 绕过/CORS/JWT（CWE-306/CWE-942/CWE-347）、SSO 任意登录绕过（CWE-287）、越权 IDOR（CWE-639）、批量赋值提权（CWE-915）、金融逻辑漏洞与 TOCTOU（CWE-840/CWE-362）、可选审计层硬编码密钥（CWE-798，`--audit`）。
+**内置 47 条高置信度规则**（33 条服务端/Web + 14 条移动端）：SQL 注入含私有 SDK 封装（CWE-89）、OS 命令注入（CWE-78）、代码/表达式注入（CWE-94/95）、反序列化（CWE-502）、XXE（CWE-611）、路径穿越（CWE-22）、SSRF（CWE-918）、SSTI（CWE-1336）、XSS（CWE-79）、鉴权/Filter URI 绕过/CORS/JWT（CWE-306/942/347）、SSO 任意登录绕过（CWE-287）、越权 IDOR（CWE-639）、批量赋值（CWE-915）、金融逻辑与 TOCTOU（CWE-840/362）、Android APK/AXML/DEX/ELF 与 iOS IPA/Mach-O/ATS/Keychain/WebView/TLS（`MOB-AND-*`、`MOB-IOS-*`）及密钥审计层（CWE-798）。
 
 ---
 
@@ -101,7 +103,7 @@ flowchart TD
 | **JoyChou93/java-sec-code**（Spring Boot + MyBatis） | **80 文件** | **0** | < 0.25 s | **检出 51 个真漏洞**（覆盖 9 大类：MyBatis `${}`、8/8 XXE 且 `/sec` 0 误报、XStream、QLExpress、JDBC Attack、CORS/Auth）+ 自动识别全局前后台暴露面 |
 | **Spring PetClinic**（健康 Spring Boot 标杆） | **50 文件** | **0** | < 0.1 s | **0 误报** + 0 条误报利用链 + 17 个端点测绘 |
 | **Python 3.9 标准库核心模块** | **498 文件** | **0** | 5.00 s | **0 误报**，自动跨 3 层复现 **CVE-2015-20107**（`mailcap.py:275`） |
-| **Precisa 自身源码与测试集** | **38 文件** | **0** | < 0.2 s | **0 误报**，**21/21 单元测试全部通过** |
+| **Precisa 自身源码与测试集** | **42 文件** | **0** | < 0.2 s | **0 误报**，**23/23 单元测试全部通过**（含 Android APK / iOS IPA 二进制实测） |
 
 ---
 

@@ -41,15 +41,26 @@ def compute_fingerprint(finding, base_dir=None):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
+def _safe_getline(filepath, lineno):
+    if not filepath or "!" in str(filepath) or str(filepath).lower().endswith((".apk", ".aab", ".ipa", ".jar", ".war", ".dex", ".so", ".zip")):
+        return ""
+    try:
+        return linecache.getline(filepath, lineno)
+    except Exception:
+        return ""
+
+
 def resolve_enclosing_symbol(filepath, lineno, max_lookback=60):
     """Walk backwards from `lineno` to identify the enclosing function/method/XML statement."""
     if not filepath or not lineno:
         return ""
+    if "!" in str(filepath) or str(filepath).lower().endswith((".apk", ".aab", ".ipa", ".jar", ".war", ".dex", ".so", ".zip")):
+        return os.path.basename(str(filepath))
     enclosing_fn = ""
     enclosing_cls = ""
     start = max(1, int(lineno) - max_lookback)
     for ln in range(int(lineno), start - 1, -1):
-        line = linecache.getline(filepath, ln)
+        line = _safe_getline(filepath, ln)
         if not line:
             continue
         if not enclosing_fn:
@@ -90,7 +101,7 @@ def build_context_window(filepath, lineno, radius=4):
     rows = []
     formatted = []
     for ln in range(s, e + 1):
-        raw = linecache.getline(filepath, ln)
+        raw = _safe_getline(filepath, ln)
         if not raw:
             if ln > lineno:
                 break
