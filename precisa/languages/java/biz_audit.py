@@ -200,22 +200,35 @@ def _first_str(ann):
     return ""
 
 
-def _resolve_1hop_methods(ci, mi, classes_by_name, impls_by_interface=None):
-    """Collect helper/service MethodInfo objects (including Interface -> Impl) directly called by `mi`."""
+def _resolve_1hop_methods(ci, mi, classes_by_name, impls_by_interface=None, _cache=None, max_callees=16):
+    """Collect helper/service MethodInfo objects (including Interface -> Impl) directly called by `mi`.
+
+    Cached by `mi.key` and bounded to prevent fan-out explosion on generic interfaces in huge monorepos.
+    """
+    if _cache is not None and mi.key in _cache:
+        return _cache[mi.key]
     callees = []
     seen = set()
     impls = impls_by_interface or {}
+    # Single linear pass to collect local variable types & call expressions (O(N), never O(N^2)!)
+    local_var_types = {}
+    call_nodes = []
     for n in _iter_ast(mi.decl.body):
-        if not isinstance(n, jp.CallExpr):
-            continue
-        mname = None
-        target_type = None
+        if isinstance(n, jp.VarDecl):
+            local_var_types[n.name] = _simple(n.type_name)
+        elif isinstance(n, jp.CallExpr):
+            call_nodes.append(n)
+    for n in call_nodes:
+        if len(callees) >= max_callees:
+            break
         if isinstance(n.callee, jp.Ident):
             mname = n.callee.name
             for cand in ci.methods.get(mname, ()):
                 if cand.key not in seen:
                     seen.add(cand.key)
                     callees.append(cand)
+                    if len(callees) >= max_callees:
+                        break
         elif isinstance(n.callee, jp.MemberAccess):
             mname = n.callee.attr
             if isinstance(n.callee.obj, jp.Ident):
@@ -225,19 +238,24 @@ def _resolve_1hop_methods(ci, mi, classes_by_name, impls_by_interface=None):
                         if cand.key not in seen:
                             seen.add(cand.key)
                             callees.append(cand)
-                else:
-                    target_type = ci.field_types.get(oname)
-                    if not target_type:
-                        for vn in _iter_ast(mi.decl.body):
-                            if isinstance(vn, jp.VarDecl) and vn.name == oname:
-                                target_type = _simple(vn.type_name)
+                            if len(callees) >= max_callees:
                                 break
+                else:
+                    target_type = ci.field_types.get(oname) or local_var_types.get(oname)
                     if target_type:
-                        for tc in list(classes_by_name.get(target_type, ())) + list(impls.get(target_type, ())):
+                        # Cap candidate classes per type to avoid blowup on generic interfaces like IService/Mapper
+                        t_cands = list(classes_by_name.get(target_type, ()))[:4] + list(impls.get(target_type, ()))[:4]
+                        for tc in t_cands:
                             for cand in tc.methods.get(mname, ()):
                                 if cand.key not in seen:
                                     seen.add(cand.key)
                                     callees.append(cand)
+                                    if len(callees) >= max_callees:
+                                        break
+                            if len(callees) >= max_callees:
+                                break
+    if _cache is not None:
+        _cache[mi.key] = callees
     return callees
 
 
@@ -803,10 +821,11 @@ def _audit_sso_bypass(ci, mi, http_meta, callees, out):
     ))
 
 
-def run_java_biz_audit(file_infos, classes_by_name, attack_surface, impls_by_interface=None):
+def run_java_biz_audit(file_infos, classes_by_name, attack_surface, impls_by_interface=None, progress_cb=None):
     """Run deterministic Zero-FP Auth, IDOR, Mass Assignment & Financial Business Logic checks."""
     out = []
     seen = set()
+    callee_cache = {}
 
     def _emit_unique(f):
         k = f.key()
@@ -819,6 +838,7 @@ def run_java_biz_audit(file_infos, classes_by_name, attack_surface, impls_by_int
     for f in auth_findings:
         _emit_unique(f)
 
+    endpoints = []
     for fi in file_infos:
         for ci in fi.classes.values():
             for mlist in ci.methods.values():
@@ -826,22 +846,38 @@ def run_java_biz_audit(file_infos, classes_by_name, attack_surface, impls_by_int
                     if mi.decl.body is None:
                         continue
                     http_meta = _method_http_info(ci, mi)
-                    if http_meta is None:
-                        continue
-                    callees = _resolve_1hop_methods(ci, mi, classes_by_name, impls_by_interface=impls_by_interface)
-                    # Expand to 2-hop callees (Controller -> ServiceImpl -> Manager/DAO) for ownership/guard checks
-                    callees_2hop = list(callees)
-                    seen_k = {c.key for c in callees_2hop}
-                    for c1 in callees:
-                        for c2 in _resolve_1hop_methods(c1.cls, c1, classes_by_name, impls_by_interface=impls_by_interface):
-                            if c2.key not in seen_k:
-                                seen_k.add(c2.key)
-                                callees_2hop.append(c2)
-                    batch = []
-                    _audit_idor(ci, mi, http_meta, callees_2hop, batch)
-                    _audit_mass_assign(ci, mi, http_meta, callees, classes_by_name, batch)
-                    _audit_biz_logic(ci, mi, http_meta, callees_2hop, batch, classes_by_name=classes_by_name)
-                    _audit_sso_bypass(ci, mi, http_meta, callees_2hop, batch)
-                    for f in batch:
-                        _emit_unique(f)
+                    if http_meta is not None:
+                        endpoints.append((ci, mi, http_meta))
+
+    total_eps = len(endpoints)
+    if progress_cb and total_eps:
+        progress_cb("Java auth/IDOR/biz-logic audit (%d HTTP endpoints)..." % total_eps)
+
+    for idx, (ci, mi, http_meta) in enumerate(endpoints, 1):
+        if progress_cb and (idx == total_eps or idx % 500 == 0):
+            progress_cb("Java biz-logic audit: %d/%d endpoints" % (idx, total_eps))
+        callees = _resolve_1hop_methods(
+            ci, mi, classes_by_name, impls_by_interface=impls_by_interface, _cache=callee_cache
+        )
+        # Bounded 2-hop expansion (Controller -> ServiceImpl -> Manager/DAO, capped at 24 methods)
+        callees_2hop = list(callees)
+        seen_k = {c.key for c in callees_2hop}
+        for c1 in callees:
+            if len(callees_2hop) >= 24:
+                break
+            for c2 in _resolve_1hop_methods(
+                c1.cls, c1, classes_by_name, impls_by_interface=impls_by_interface, _cache=callee_cache, max_callees=8
+            ):
+                if c2.key not in seen_k:
+                    seen_k.add(c2.key)
+                    callees_2hop.append(c2)
+                    if len(callees_2hop) >= 24:
+                        break
+        batch = []
+        _audit_idor(ci, mi, http_meta, callees_2hop, batch)
+        _audit_mass_assign(ci, mi, http_meta, callees, classes_by_name, batch)
+        _audit_biz_logic(ci, mi, http_meta, callees_2hop, batch, classes_by_name=classes_by_name)
+        _audit_sso_bypass(ci, mi, http_meta, callees_2hop, batch)
+        for f in batch:
+            _emit_unique(f)
     return out

@@ -451,11 +451,14 @@ class JavaProjectAnalyzer(object):
                 break
 
         # Final verification pass
+        total_files = len(self.files)
         if self.progress_cb:
-            self.progress_cb("Java 5-stage proof verification & auth/IDOR/biz-logic audit...")
+            self.progress_cb("Java 5-stage proof verification (%d files)..." % total_files)
         all_findings = {}
         all_suppressed = {}
-        for fi in self.files:
+        for f_idx, fi in enumerate(self.files, 1):
+            if self.progress_cb and (f_idx == total_files or f_idx % 200 == 0):
+                self.progress_cb("Java 5-stage proof verification: %d/%d files" % (f_idx, total_files))
             for ci in fi.classes.values():
                 for mlist in ci.methods.values():
                     for mi in mlist:
@@ -470,8 +473,14 @@ class JavaProjectAnalyzer(object):
                 for af in scan_text_secrets(fi.src, fi.filepath, rule_id="JAVA-SECRET"):
                     all_findings.setdefault(af.key(), af)
 
+        if self.progress_cb:
+            self.progress_cb("Java HTTP attack surface & whitelist mapping...")
         surface = extract_java_attack_surface(self.files)
-        for bf in run_java_biz_audit(self.files, self.classes_by_name, surface, impls_by_interface=self.impls_by_interface):
+        for bf in run_java_biz_audit(
+            self.files, self.classes_by_name, surface,
+            impls_by_interface=self.impls_by_interface,
+            progress_cb=self.progress_cb,
+        ):
             all_findings.setdefault(bf.key(), bf)
 
         findings_list = sorted(all_findings.values(), key=lambda x: (x.file, x.line, x.col, x.rule_id))
