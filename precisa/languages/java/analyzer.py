@@ -264,10 +264,11 @@ def _instantiate_av(ret_av, arg_avs, call_step):
 
 
 class JavaProjectAnalyzer(object):
-    def __init__(self, audit=False, custom_rules=None, max_fixpoint_iters=5):
+    def __init__(self, audit=False, custom_rules=None, max_fixpoint_iters=5, progress_cb=None):
         self.audit = audit
         self.custom = custom_rules
         self.max_iters = max_fixpoint_iters
+        self.progress_cb = progress_cb
         self.files = []
         self.classes_by_name = {}   # simple class name -> list[JavaClassInfo]
         self.impls_by_interface = {} # interface/super simple name -> list[JavaClassInfo]
@@ -277,7 +278,10 @@ class JavaProjectAnalyzer(object):
         self.parse_errors = []
 
     def index_files(self, files):
-        for fp in files:
+        total = len(files)
+        for idx, fp in enumerate(files, 1):
+            if self.progress_cb and (idx == 1 or idx % 100 == 0 or idx == total):
+                self.progress_cb("Java AST indexing: %d/%d files" % (idx, total))
             try:
                 with open(fp, "r", encoding="utf-8", errors="replace") as f:
                     src = f.read()
@@ -434,6 +438,8 @@ class JavaProjectAnalyzer(object):
 
         # Fixpoint inter-procedural summary computation
         for _it in range(self.max_iters):
+            if self.progress_cb:
+                self.progress_cb("Java fixpoint summaries: iter %d/%d (%d methods)" % (_it + 1, self.max_iters, len(self.methods)))
             changed = False
             for key, mi in self.methods.items():
                 summary = self._summarize_method(mi)
@@ -445,6 +451,8 @@ class JavaProjectAnalyzer(object):
                 break
 
         # Final verification pass
+        if self.progress_cb:
+            self.progress_cb("Java 5-stage proof verification & auth/IDOR/biz-logic audit...")
         all_findings = {}
         all_suppressed = {}
         for fi in self.files:

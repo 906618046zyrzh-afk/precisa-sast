@@ -103,7 +103,7 @@ flowchart TD
 | **JoyChou93/java-sec-code**（Spring Boot + MyBatis） | **80 文件** | **0** | < 0.25 s | **检出 51 个真漏洞**（覆盖 9 大类：MyBatis `${}`、8/8 XXE 且 `/sec` 0 误报、XStream、QLExpress、JDBC Attack、CORS/Auth）+ 自动识别全局前后台暴露面 |
 | **Spring PetClinic**（健康 Spring Boot 标杆） | **50 文件** | **0** | < 0.1 s | **0 误报** + 0 条误报利用链 + 17 个端点测绘 |
 | **Python 3.9 标准库核心模块** | **498 文件** | **0** | 5.00 s | **0 误报**，自动跨 3 层复现 **CVE-2015-20107**（`mailcap.py:275`） |
-| **Precisa 自身源码与测试集** | **42 文件** | **0** | < 0.2 s | **0 误报**，**23/23 单元测试全部通过**（含 Android APK / iOS IPA 二进制实测） |
+| **Precisa 自身源码与测试集** | **44 文件** | **0** | < 0.2 s | **0 误报**，**24/24 单元测试全部通过**（含商业 HTML/MD 报告与 APK/IPA 二进制实测） |
 
 ---
 
@@ -116,8 +116,9 @@ curl -fsSL https://raw.githubusercontent.com/906618046zyrzh-afk/precisa-sast/mai
 git clone https://github.com/906618046zyrzh-afk/precisa-sast.git
 cd precisa-sast
 
-# 1. 轻量档：全链路调用栈 + HTTP 攻击面 + 五阶段拦截详情（0 Token）
-python3 -m precisa scan /path/to/repo --lang java --full-chain --surface --show-suppressed
+# 1. 轻量档：一键输出商业级离线交互式 HTML / Markdown 报告（根据后缀自动识别格式，终端实时显示进度！）
+python3 -m precisa scan /path/to/repo --audit --out report.html
+python3 -m precisa scan /path/to/repo --audit --out report.md
 
 # 2. 增量 MR 门禁（基于基线仅阻断新增漏洞，输出 GitLab SAST v15 报告）
 python3 -m precisa scan /path/to/repo --baseline .precisa-baseline.json --format gitlab --out gl-sast-report.json

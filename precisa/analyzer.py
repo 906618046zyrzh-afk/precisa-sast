@@ -257,11 +257,12 @@ def _module_name_for(filepath, root_dir):
 
 
 class ProjectAnalyzer(object):
-    def __init__(self, audit=False, custom_rules=None, max_fixpoint_iters=5, languages=None):
+    def __init__(self, audit=False, custom_rules=None, max_fixpoint_iters=5, languages=None, progress_cb=None):
         self.audit = audit
         self.custom = custom_rules or CustomRulesRegistry()
         self.max_iters = max_fixpoint_iters
         self.languages = languages
+        self.progress_cb = progress_cb
         self.modules = {}           # mod_name -> ModuleInfo
         self.short_mod_map = {}     # leaf_mod_name -> mod_name
         self.functions = {}         # (mod_name, qualname) -> FuncInfo
@@ -363,7 +364,12 @@ class ProjectAnalyzer(object):
 
     # ------------------------------------------------------------------ scan entry
     def scan_path(self, target_path):
+        if self.progress_cb:
+            self.progress_cb("Discovering source & mobile files in %s ..." % target_path)
         files_by_lang, root_dir = collect_source_files(target_path, languages=self.languages)
+        if self.progress_cb:
+            summary = ", ".join("%s=%d" % (k, len(v)) for k, v in sorted(files_by_lang.items()) if v) or "0 source files"
+            self.progress_cb("Discovered: %s" % summary)
         py_files = files_by_lang.get("python", [])
         if py_files:
             self.index_files(py_files, root_dir)
@@ -433,9 +439,14 @@ class ProjectAnalyzer(object):
             backend = get_language_backend(lang)
             if backend is None:
                 continue
-            lres = backend.analyze_files(
-                lang_files, root_dir, audit=self.audit, custom_rules=self.custom
-            )
+            try:
+                lres = backend.analyze_files(
+                    lang_files, root_dir, audit=self.audit, custom_rules=self.custom, progress_cb=self.progress_cb
+                )
+            except TypeError:
+                lres = backend.analyze_files(
+                    lang_files, root_dir, audit=self.audit, custom_rules=self.custom
+                )
             lcount = lres.get("files_scanned", len(lang_files))
             files_scanned += lcount
             if lcount:
@@ -471,6 +482,8 @@ class ProjectAnalyzer(object):
             if ires.get("mobile_meta"):
                 mobile_meta["ios"] = ires["mobile_meta"]
 
+        if self.progress_cb:
+            self.progress_cb("Reconstructing call stacks, full-stack topology & causal attack chains...")
         findings_list = sorted(all_findings.values(), key=lambda x: (x.file, x.line, x.col, x.rule_id))
         for f in findings_list:
             enrich_finding_evidence(f, attack_surface=all_surface, base_dir=root_dir)

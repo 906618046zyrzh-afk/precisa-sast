@@ -1213,6 +1213,40 @@ class TestPrecisaEngine(unittest.TestCase):
                 }, fmt=plistlib.FMT_XML))
             self.assertEqual(len(ProjectAnalyzer().scan_path(safe_ios)["findings"]), 0)
 
+    def test_commercial_html_and_markdown_reports_with_auto_format(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "OrderCtrl.java")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(
+                    "import org.springframework.web.bind.annotation.*;\n"
+                    "import java.sql.*;\n"
+                    "@RestController\n"
+                    "public class OrderCtrl {\n"
+                    "    private Connection conn;\n"
+                    "    @GetMapping(\"/orders\")\n"
+                    "    public void list(@RequestParam String q) throws Exception {\n"
+                    "        conn.createStatement().executeQuery(\"SELECT * FROM orders WHERE q = '\" + q + \"'\");\n"
+                    "    }\n"
+                    "}\n"
+                )
+            html_out = os.path.join(td, "audit-report.html")
+            md_out = os.path.join(td, "audit-report.md")
+            # Auto-detects HTML from .html extension & Markdown from .md extension without needing --format!
+            rc1 = cli_main(["scan", src, "--out", html_out, "--exit-zero", "--quiet"])
+            rc2 = cli_main(["scan", src, "--out", md_out, "--exit-zero", "--quiet"])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            with open(html_out, "r", encoding="utf-8") as fh:
+                htxt = fh.read()
+            self.assertIn("<!DOCTYPE html>", htxt)
+            self.assertIn("Precisa 精盾 SAST", htxt)
+            self.assertIn("JAVA-SQLI", htxt)
+            with open(md_out, "r", encoding="utf-8") as fh:
+                mtxt = fh.read()
+            self.assertIn("# Precisa SAST 安全审计报告", mtxt)
+            self.assertIn("JAVA-SQLI", mtxt)
+            self.assertIn("```mermaid", mtxt)
+
 
 if __name__ == "__main__":
     unittest.main()

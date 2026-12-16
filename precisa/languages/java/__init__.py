@@ -9,8 +9,8 @@ class JavaLanguageBackend(LanguageBackend):
     extensions = (".java",)
     aliases = ("jdk", "jvm")
 
-    def analyze_files(self, files, root_dir, audit=False, custom_rules=None):
-        analyzer = JavaProjectAnalyzer(audit=audit, custom_rules=custom_rules)
+    def analyze_files(self, files, root_dir, audit=False, custom_rules=None, progress_cb=None):
+        analyzer = JavaProjectAnalyzer(audit=audit, custom_rules=custom_rules, progress_cb=progress_cb)
         return analyzer.analyze_files(files, root_dir)
 
 

@@ -20,6 +20,8 @@ from precisa.integrations import (
     to_junit_xml,
     to_n8n_cli_json,
 )
+from precisa.report_html import to_html_report
+from precisa.report_md import to_markdown_report
 from precisa.sarif import to_sarif
 from precisa.server import run_server
 
@@ -208,9 +210,18 @@ def _parse_langs(lang_arg):
 
 
 def cmd_scan(args):
+    import time as _time
+    t_start = _time.time()
     custom = load_custom_rules(args.rules) if args.rules else None
     langs = _parse_langs(getattr(args, "lang", None))
-    analyzer = ProjectAnalyzer(audit=args.audit, custom_rules=custom, languages=langs)
+    show_prog = bool(getattr(args, "progress", False)) or (not getattr(args, "quiet", False) and sys.stderr.isatty())
+
+    def _progress(msg):
+        if show_prog:
+            sys.stderr.write("[Precisa +%5.1fs] %s\n" % (_time.time() - t_start, msg))
+            sys.stderr.flush()
+
+    analyzer = ProjectAnalyzer(audit=args.audit, custom_rules=custom, languages=langs, progress_cb=_progress if show_prog else None)
 
     repo_meta = None
     cleanup_repo = None
@@ -278,7 +289,19 @@ def cmd_scan(args):
             jc = JiraCloudClient(args.jira_url, args.jira_email, args.jira_token, args.jira_project)
             jc.sync_findings(active_findings, resolved_fingerprints=resolved_fps, base_dir=base_dir)
 
-        if args.format == "text":
+        # Smart auto-format detection from --out extension when user left --format at default 'text'
+        fmt = args.format
+        if fmt == "text" and args.out:
+            ext = os.path.splitext(args.out)[1].lower()
+            fmt = {
+                ".html": "html", ".htm": "html",
+                ".md": "md", ".markdown": "md",
+                ".json": "json",
+                ".sarif": "sarif",
+                ".xml": "junit",
+            }.get(ext, fmt)
+
+        if fmt == "text":
             out_str = _fmt_text(
                 res,
                 show_suppressed=args.show_suppressed,
@@ -289,7 +312,17 @@ def cmd_scan(args):
                 deep_report=deep_report,
                 base_dir=base_dir,
             )
-        elif args.format == "json":
+        elif fmt == "html":
+            out_str = to_html_report(
+                res, active_findings=active_findings, base_dir=base_dir,
+                target_label=getattr(args, "git_url", None) or getattr(args, "path", None) or base_dir,
+            )
+        elif fmt == "md":
+            out_str = to_markdown_report(
+                res, active_findings=active_findings, base_dir=base_dir,
+                target_label=getattr(args, "git_url", None) or getattr(args, "path", None) or base_dir,
+            )
+        elif fmt == "json":
             payload = {
                 "scan_mode": scan_mode,
                 "repo": repo_meta or {},
@@ -317,7 +350,7 @@ def cmd_scan(args):
             if deep_report is not None:
                 payload["deep_audit"] = deep_report
             out_str = json.dumps(payload, indent=2, ensure_ascii=False)
-        elif args.format == "n8n":
+        elif fmt == "n8n":
             out_str = json.dumps(
                 to_n8n_cli_json(
                     res, active_findings=active_findings, scan_mode=scan_mode, diff=diff,
@@ -325,14 +358,14 @@ def cmd_scan(args):
                 ),
                 indent=2, ensure_ascii=False,
             )
-        elif args.format == "sarif":
+        elif fmt == "sarif":
             out_str = json.dumps(to_sarif(active_findings, base_dir=base_dir), indent=2, ensure_ascii=False)
-        elif args.format == "gitlab":
+        elif fmt == "gitlab":
             out_str = json.dumps(to_gitlab_sast(active_findings, base_dir=base_dir), indent=2, ensure_ascii=False)
-        elif args.format == "junit":
+        elif fmt == "junit":
             out_str = to_junit_xml(active_findings, files_scanned=res["files_scanned"], base_dir=base_dir)
         else:
-            raise ValueError("unsupported format %r" % args.format)
+            raise ValueError("unsupported format %r" % fmt)
 
         if args.out:
             d = os.path.dirname(args.out)
@@ -340,7 +373,13 @@ def cmd_scan(args):
                 os.makedirs(d, exist_ok=True)
             with open(args.out, "w", encoding="utf-8") as f:
                 f.write(out_str + "\n")
+            _progress("Scan complete: %d finding(s), %d chain(s) -> Report saved to %s (%s)" % (
+                len(active_findings), len(res.get("attack_chains", [])), os.path.abspath(args.out), fmt.upper()
+            ))
         else:
+            _progress("Scan complete: %d finding(s), %d chain(s)" % (
+                len(active_findings), len(res.get("attack_chains", []))
+            ))
             print(out_str)
 
         if getattr(args, "exit_zero", False):
@@ -405,8 +444,12 @@ def build_parser():
                         help="Reusable local directory to cache Git clones for fast repeated scans")
     p_scan.add_argument("--lang", default=None,
                         help="Comma-separated languages to scan (e.g. java, python, javascript; default: all)")
-    p_scan.add_argument("--format", default="text", choices=["text", "json", "n8n", "sarif", "gitlab", "junit"],
-                        help="Output format (default: text; use 'n8n' for Jira-ready n8n Execute Command JSON)")
+    p_scan.add_argument("--format", default="text", choices=["text", "html", "md", "json", "n8n", "sarif", "gitlab", "junit"],
+                        help="Output format (default: text; auto-detected from --out .html/.md/.json/.sarif)")
+    p_scan.add_argument("--progress", action="store_true",
+                        help="Always show live scan progress stages on stderr")
+    p_scan.add_argument("--quiet", action="store_true",
+                        help="Suppress stderr progress messages")
     p_scan.add_argument("--exit-zero", action="store_true",
                         help="Always exit 0 even when findings exist (recommended for n8n Execute Command nodes)")
     p_scan.add_argument("--full-chain", action="store_true",

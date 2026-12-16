@@ -103,7 +103,7 @@ flowchart TD
 | **JoyChou93/java-sec-code** (Spring Boot + MyBatis) | **80 files** | **0** | < 0.25 s | **51 proven findings** across 9 categories (incl. `${}` MyBatis SQLi, 8/8 XXE with 0 FP on `/sec`, XStream, QLExpress, JDBC Attack, CORS/Auth) + **post-auth exposure tagging** |
 | **Spring PetClinic** (Healthy Spring Boot app) | **50 files** | **0** | < 0.1 s | **0 False Positives** + 0 false chains + 17 endpoints mapped |
 | **Python 3.9 Standard Library** | **498 modules** | **0** | 5.00 s | **0 False Positives**, rediscovered **CVE-2015-20107** (`mailcap.py:275`) |
-| **Precisa Self-Scan & Test Suite** | **42 files** | **0** | < 0.2 s | **0 False Positives**, **23/23** unit & integration tests passing (incl. binary APK/IPA tests) |
+| **Precisa Self-Scan & Test Suite** | **44 files** | **0** | < 0.2 s | **0 False Positives**, **24/24** unit & integration tests passing (incl. HTML/MD & binary APK/IPA tests) |
 
 ---
 
@@ -116,8 +116,9 @@ curl -fsSL https://raw.githubusercontent.com/906618046zyrzh-afk/precisa-sast/mai
 git clone https://github.com/906618046zyrzh-afk/precisa-sast.git
 cd precisa-sast
 
-# 1. Zero-LLM scan with full-chain call stack, HTTP attack surface & suppression reasons
-python3 -m precisa scan /path/to/repo --lang java --full-chain --surface --show-suppressed
+# 1. Zero-LLM scan -> standalone interactive HTML or Markdown report (auto-detected from --out, with live stderr progress!)
+python3 -m precisa scan /path/to/repo --audit --out report.html
+python3 -m precisa scan /path/to/repo --audit --out report.md
 
 # 2. Incremental MR gate (blocks only NEW findings against baseline)
 python3 -m precisa scan /path/to/repo --baseline .precisa-baseline.json --format gitlab --out gl-sast-report.json
