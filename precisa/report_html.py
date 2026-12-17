@@ -22,6 +22,146 @@ def _rel(path, base_dir=None):
     return str(path or "").replace(os.sep, "/")
 
 
+def _build_global_graph(f_dicts, chains, surface, base_dir=None):
+    """Build a deduplicated global code-association & attack-chain graph for 2D/3D interactive rendering."""
+    nodes = {}
+    edges = []
+    edge_keys = set()
+
+    layer_order = {
+        "frontend": 0, "gateway": 1, "entrypoint": 2, "entry": 2,
+        "controller": 3, "bypass": 3, "service": 4, "escalate": 4,
+        "pivot": 4, "mapper": 5, "sink": 6, "impact": 6,
+    }
+
+    def add_node(nid, label, layer, file_path="", line=0, detail="", vuln=False, pre_auth=False, severity="", finding_idx=-1):
+        rel_f = _rel(file_path, base_dir) if file_path else ""
+        if nid not in nodes:
+            nodes[nid] = {
+                "id": nid,
+                "label": str(label or nid)[:36],
+                "layer": layer,
+                "col": layer_order.get(layer, 4),
+                "file": rel_f,
+                "line": int(line or 0),
+                "detail": str(detail or "")[:160],
+                "vuln": bool(vuln),
+                "pre_auth": bool(pre_auth),
+                "severity": severity or "",
+                "finding_idx": finding_idx,
+            }
+        else:
+            nd = nodes[nid]
+            if vuln:
+                nd["vuln"] = True
+            if pre_auth:
+                nd["pre_auth"] = True
+            if severity and not nd["severity"]:
+                nd["severity"] = severity
+            if finding_idx >= 0 and nd["finding_idx"] < 0:
+                nd["finding_idx"] = finding_idx
+        return nid
+
+    def add_edge(src, dst, kind="call", label="", vuln=False):
+        if not src or not dst or src == dst:
+            return
+        k = (src, dst, kind)
+        if k in edge_keys:
+            return
+        edge_keys.add(k)
+        edges.append({"source": src, "target": dst, "kind": kind, "label": str(label or "")[:40], "vuln": bool(vuln)})
+
+    # 1) All findings -> full_stack_chain or call_stack -> connected code lineage
+    for idx, f in enumerate(f_dicts[:200]):
+        ep = f.get("entrypoint") or {}
+        is_pa = ep.get("exposure") == "pre_auth"
+        sev = f.get("severity") or "medium"
+        chain_nodes = (f.get("full_stack_chain") or {}).get("nodes") or []
+        prev_id = None
+        if chain_nodes:
+            for cn in chain_nodes:
+                layer = cn.get("layer") or "service"
+                lbl = cn.get("label") or cn.get("detail") or layer
+                fp = cn.get("file") or f.get("file") or ""
+                ln = cn.get("line") or f.get("line") or 0
+                nid = "%s::%s::%s" % (layer, lbl, _rel(fp, base_dir))
+                add_node(
+                    nid, lbl, layer, fp, ln,
+                    detail=cn.get("detail") or f.get("title") or "",
+                    vuln=True, pre_auth=(is_pa and layer in ("entrypoint", "controller", "sink")),
+                    severity=sev if layer == "sink" else "",
+                    finding_idx=idx,
+                )
+                if prev_id:
+                    add_edge(prev_id, nid, kind="taint", label=f.get("rule_id") or "", vuln=True)
+                prev_id = nid
+        else:
+            # Fallback: Entrypoint -> CallStack -> Sink
+            if ep.get("path"):
+                ep_lbl = "%s %s" % (ep.get("http_method") or "HTTP", ep.get("path"))
+                prev_id = add_node(
+                    "entrypoint::%s" % ep_lbl, ep_lbl, "entrypoint",
+                    ep.get("file") or f.get("file"), ep.get("line") or 0,
+                    detail="%s.%s (%s)" % (ep.get("controller") or "", ep.get("handler") or "", ep.get("auth_level") or ""),
+                    vuln=True, pre_auth=is_pa, finding_idx=idx,
+                )
+            for fr in (f.get("call_stack") or []):
+                role = fr.get("role") or "service"
+                layer = "sink" if role == "sink" else ("controller" if role == "source" else "service")
+                lbl = fr.get("symbol") or os.path.basename(fr.get("file") or "") or role
+                nid = "%s::%s::%s" % (layer, lbl, _rel(fr.get("file") or "", base_dir))
+                add_node(nid, lbl, layer, fr.get("file") or "", fr.get("line") or 0,
+                         detail=fr.get("step") or "", vuln=True, severity=sev if layer == "sink" else "", finding_idx=idx)
+                if prev_id:
+                    add_edge(prev_id, nid, kind="taint", label=f.get("rule_id") or "", vuln=True)
+                prev_id = nid
+            sink_id = add_node(
+                "sink::%s::%s:%s" % (f.get("rule_id"), _rel(f.get("file"), base_dir), f.get("line")),
+                "%s (%s)" % (f.get("rule_id"), f.get("sink") or ""),
+                "sink", f.get("file") or "", f.get("line") or 0,
+                detail=f.get("title") or "", vuln=True, pre_auth=is_pa, severity=sev, finding_idx=idx,
+            )
+            if prev_id:
+                add_edge(prev_id, sink_id, kind="taint", label=f.get("rule_id") or "", vuln=True)
+
+    # 2) Causal Attack Chains (connect cross-endpoint exploitation paths)
+    for ch in (chains or [])[:40]:
+        prev_id = None
+        ce = ch.get("causal_edge") or {}
+        edge_lbl = ce.get("resource") or ch.get("category") or "chain"
+        for st in ch.get("steps") or []:
+            stage = st.get("stage") or "impact"
+            lbl = st.get("label") or stage
+            nid = "chain::%s::%s" % (stage, lbl)
+            add_node(nid, lbl, stage, st.get("file") or "", st.get("line") or 0,
+                     detail=ch.get("impact_summary") or ch.get("title") or "",
+                     vuln=True, pre_auth=(stage == "entry"), severity=ch.get("severity") or "high")
+            if prev_id:
+                add_edge(prev_id, nid, kind="causal", label=edge_lbl, vuln=True)
+            prev_id = nid
+
+    # 3) Attack Surface (API -> Controller architecture context, capped for crisp rendering)
+    for ep in (surface or [])[:80]:
+        ep_lbl = "%s %s" % (ep.get("http_method") or "HTTP", ep.get("path") or "/")
+        ctrl_lbl = ep.get("controller") or "Controller"
+        is_pa = ep.get("exposure") == "pre_auth"
+        ep_id = add_node(
+            "entrypoint::%s" % ep_lbl, ep_lbl, "entrypoint",
+            ep.get("file") or "", ep.get("line") or 0,
+            detail="auth=%s | exposure=%s" % (ep.get("auth_level") or "", ep.get("exposure") or ""),
+            vuln=False, pre_auth=is_pa,
+        )
+        ctrl_id = add_node(
+            "controller::%s" % ctrl_lbl, ctrl_lbl, "controller",
+            ep.get("file") or "", ep.get("line") or 0,
+            detail="Controller %s.%s" % (ctrl_lbl, ep.get("handler") or ""),
+            vuln=False,
+        )
+        add_edge(ep_id, ctrl_id, kind="route", label=ep.get("http_method") or "", vuln=False)
+
+    return {"nodes": list(nodes.values()), "edges": edges}
+
+
 def to_html_report(scan_result, active_findings=None, base_dir=None, target_label=None):
     """Build a standalone, offline-ready, commercial-grade interactive HTML SAST report."""
     findings = list(scan_result.get("findings", [])) if active_findings is None else list(active_findings)
@@ -80,6 +220,7 @@ def to_html_report(scan_result, active_findings=None, base_dir=None, target_labe
         "needs_review": needs_review,
         "attack_surface": surface[:500],
         "suppressed": suppressed[:300],
+        "global_graph": _build_global_graph(f_dicts, chains, surface, base_dir=base_dir),
     }
     data_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
     title_esc = html.escape("Precisa SAST 安全审计报告 — %s" % payload["target"])
@@ -133,6 +274,18 @@ def to_html_report(scan_result, active_findings=None, base_dir=None, target_labe
   .row-item > summary:hover { background: rgba(56,189,248,0.06); }
   .row-detail { padding: 10px 14px 14px; border-top: 1px solid var(--border); }
   .view-bar { display: flex; gap: 6px; align-items: center; }
+  .graph-shell { display: grid; grid-template-columns: 1fr 310px; gap: 14px; }
+  @media (max-width: 960px) { .graph-shell { grid-template-columns: 1fr; } }
+  .graph-stage { position: relative; background: radial-gradient(circle at 50% 45%, #111D35 0%, #070C17 100%); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; height: 580px; }
+  .graph-toolbar { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; z-index: 4; pointer-events: none; }
+  .graph-toolbar > div { display: flex; gap: 6px; flex-wrap: wrap; pointer-events: auto; }
+  .gbtn { background: rgba(15,23,42,0.88); color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 5px 10px; font-size: 12px; cursor: pointer; backdrop-filter: blur(4px); }
+  .gbtn:hover, .gbtn.active { border-color: var(--cyan); color: var(--cyan); background: rgba(56,189,248,0.16); }
+  .graph-legend { position: absolute; bottom: 10px; left: 12px; display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--muted); background: rgba(7,12,23,0.78); padding: 5px 10px; border-radius: 8px; border: 1px solid var(--border); z-index: 4; }
+  .leg-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+  .graph-side { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px; height: 580px; overflow-y: auto; font-size: 12px; }
+  .graph-side h3 { font-size: 14px; margin-bottom: 8px; color: var(--cyan); }
+  .kv { margin: 6px 0; color: var(--muted); } .kv strong { color: var(--text); }
   .nav { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
   .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
   .tab { background: var(--panel); color: var(--muted); border: 1px solid var(--border); padding: 7px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 500; }
@@ -196,6 +349,7 @@ def to_html_report(scan_result, active_findings=None, base_dir=None, target_labe
   <div class="nav">
     <div class="tabs">
       <button class="tab active" onclick="setTab('findings', this)">已证成漏洞 (<span id="cFnd">0</span>)</button>
+      <button class="tab" onclick="setTab('graph', this)">🌐 全局关联图谱 (<span id="cGrp">0</span>)</button>
       <button class="tab" onclick="setTab('chains', this)">复合攻击链 (<span id="cChn">0</span>)</button>
       <button class="tab" onclick="setTab('review', this)">待复审池 (<span id="cRev">0</span>)</button>
       <button class="tab" onclick="setTab('surface', this)">HTTP 攻击面 (<span id="cSrf">0</span>)</button>
@@ -304,6 +458,276 @@ function setTab(t, el){
   render();
 }
 
+let gState = { mode: "3d", vulnOnly: false, yaw: 0.45, pitch: 0.25, zoom: 1.0, panX: 0, panY: 0, selId: null, raf: null };
+
+function renderGlobalGraph(box){
+  const raw = REPORT.global_graph || {nodes:[], edges:[]};
+  if(!raw.nodes.length){ box.innerHTML='<div class="empty">当前扫描未提取到代码调用或 API 拓扑节点。</div>'; return; }
+  box.innerHTML = `<div class="graph-shell">
+    <div class="graph-stage" id="gStage">
+      <div class="graph-toolbar">
+        <div>
+          <button class="gbtn ${gState.mode==='3d'?'active':''}" onclick="setGMode('3d')">🌌 3D 立体视图</button>
+          <button class="gbtn ${gState.mode==='layered'?'active':''}" onclick="setGMode('layered')">🏛️ 2D 分层架构</button>
+          <button class="gbtn ${gState.mode==='force'?'active':''}" onclick="setGMode('force')">🕸️ 2D 力导向星云</button>
+        </div>
+        <div>
+          <button class="gbtn ${gState.vulnOnly?'active':''}" onclick="toggleGVuln()">${gState.vulnOnly?'✓ 仅漏洞链路':'全部代码拓扑'}</button>
+          <button class="gbtn" onclick="resetGView()">重置视角</button>
+        </div>
+      </div>
+      <canvas id="gCanvas" style="width:100%;height:100%;display:block;cursor:grab"></canvas>
+      <div class="graph-legend">
+        <span><i class="leg-dot" style="background:#38BDF8"></i>前端/横向</span>
+        <span><i class="leg-dot" style="background:#818CF8"></i>API 入口</span>
+        <span><i class="leg-dot" style="background:#60A5FA"></i>控制层</span>
+        <span><i class="leg-dot" style="background:#34D399"></i>服务层</span>
+        <span><i class="leg-dot" style="background:#FBBF24"></i>映射层</span>
+        <span><i class="leg-dot" style="background:#FB7185"></i>漏洞汇点</span>
+        <span style="color:#64748B">| 拖拽旋转/平移 · 滚轮缩放 · 点击节点高亮链路</span>
+      </div>
+    </div>
+    <div class="graph-side" id="gSide">
+      <h3>节点关联详情</h3>
+      <p class="sub">点击左侧图谱中的任意节点，查看其完整上游/下游调用关系与漏洞定位。</p>
+      <div class="kv">节点总数：<strong>${raw.nodes.length}</strong> · 关联边数：<strong>${raw.edges.length}</strong></div>
+      <div class="kv">交互提示：3D 模式下按住左键拖动即可 360° 立体旋转；2D 力导向模式下可直接拖拽单个节点。</div>
+    </div>
+  </div>`;
+  initGraphCanvas();
+}
+
+function setGMode(m){ gState.mode = m; gState.panX = 0; gState.panY = 0; gState.zoom = 1.0; render(); }
+function toggleGVuln(){ gState.vulnOnly = !gState.vulnOnly; render(); }
+function resetGView(){ gState.yaw = 0.45; gState.pitch = 0.25; gState.zoom = 1.0; gState.panX = 0; gState.panY = 0; gState.selId = null; render(); }
+function jumpToFinding(idx){
+  if(idx < 0 || !REPORT.findings[idx]) return;
+  const f = REPORT.findings[idx];
+  document.getElementById("qSearch").value = f.rel_file || f.sink || "";
+  const firstTab = document.querySelector(".tab");
+  if(firstTab) setTab("findings", firstTab);
+}
+
+function initGraphCanvas(){
+  if(gState.raf) cancelAnimationFrame(gState.raf);
+  const cvs = document.getElementById("gCanvas");
+  if(!cvs) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = cvs.clientWidth || 860, H = cvs.clientHeight || 580;
+  cvs.width = W * dpr; cvs.height = H * dpr;
+  const ctx = cvs.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  const raw = REPORT.global_graph || {nodes:[], edges:[]};
+  const nodes = raw.nodes.filter(n => !gState.vulnOnly || n.vuln).map((n, i) => Object.assign({}, n, { idx: i, x: 0, y: 0, z: 0, vx: 0, vy: 0, sx: 0, sy: 0, sr: 10 }));
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const edges = raw.edges.filter(e => byId.has(e.source) && byId.has(e.target));
+
+  // Compute initial positions by architectural column
+  const cols = new Map();
+  for(const n of nodes){
+    if(!cols.has(n.col)) cols.set(n.col, []);
+    cols.get(n.col).push(n);
+  }
+  const colKeys = Array.from(cols.keys()).sort((a,b)=>a-b);
+  const colCount = Math.max(1, colKeys.length);
+  colKeys.forEach((ck, ci) => {
+    const arr = cols.get(ck);
+    const nx = (ci / Math.max(1, colCount - 1) - 0.5) * 620;
+    arr.forEach((n, ri) => {
+      const spread = Math.min(460, Math.max(140, arr.length * 46));
+      const ny = arr.length === 1 ? 0 : (ri / (arr.length - 1) - 0.5) * spread;
+      const angle = (ri / Math.max(1, arr.length)) * Math.PI * 2 + ci * 0.7;
+      n.x = gState.mode === "force" ? (Math.cos(angle) * 180 + nx * 0.4) : nx;
+      n.y = gState.mode === "force" ? (Math.sin(angle) * 160 + ny * 0.3) : ny;
+      n.z = Math.sin(angle) * 140 + (n.vuln ? 45 : -35);
+    });
+  });
+
+  function updateInspector(nd){
+    const side = document.getElementById("gSide");
+    if(!side) return;
+    if(!nd){
+      side.innerHTML = `<h3>节点关联详情</h3><p class="sub">点击左侧图谱节点查看详情。</p><div class="kv">当前显示：<strong>${nodes.length}</strong> 节点 · <strong>${edges.length}</strong> 关联边</div>`;
+      return;
+    }
+    const c = COLORS[nd.layer] || COLORS.service;
+    const outs = edges.filter(e => e.source === nd.id).map(e => byId.get(e.target)).filter(Boolean);
+    const ins = edges.filter(e => e.target === nd.id).map(e => byId.get(e.source)).filter(Boolean);
+    const jump = nd.finding_idx >= 0 ? `<div style="margin-top:10px"><button class="btn" style="border-color:var(--cyan);color:var(--cyan)" onclick="jumpToFinding(${nd.finding_idx})">🔍 跳转查看该漏洞详情</button></div>` : "";
+    side.innerHTML = `<h3>${esc(nd.label)}</h3>
+      <div><span class="badge b-cwe" style="border-color:${c.st};color:${c.st}">${esc(c.t)}</span>${nd.pre_auth?'<span class="badge b-crit">前台 PRE-AUTH</span>':''}${nd.vuln?'<span class="badge b-high">漏洞链路</span>':''}</div>
+      <div class="kv" style="margin-top:8px">位置：<strong>${esc(nd.file||"n/a")}${nd.line?":"+nd.line:""}</strong></div>
+      <div class="kv">说明：${esc(nd.detail||"无")}</div>
+      ${jump}
+      <div class="kv" style="margin-top:12px"><strong>上游调用 (${ins.length})：</strong>${ins.length?ins.map(x=>`<div class="sub">← ${esc(x.label)}</div>`).join(""):'<span class="sub">无</span>'}</div>
+      <div class="kv" style="margin-top:8px"><strong>下游流向 (${outs.length})：</strong>${outs.length?outs.map(x=>`<div class="sub">→ ${esc(x.label)}</div>`).join(""):'<span class="sub">无</span>'}</div>`;
+  }
+
+  function stepForce(){
+    if(gState.mode !== "force") return;
+    for(let i=0;i<nodes.length;i++){
+      const a = nodes[i];
+      a.vx += -a.x * 0.002; a.vy += -a.y * 0.002;
+      for(let j=i+1;j<nodes.length;j++){
+        const b = nodes[j];
+        let dx = a.x - b.x, dy = a.y - b.y;
+        let d2 = dx*dx + dy*dy + 40;
+        let f = 2200 / d2;
+        a.vx += dx * f / Math.sqrt(d2); a.vy += dy * f / Math.sqrt(d2);
+        b.vx -= dx * f / Math.sqrt(d2); b.vy -= dy * f / Math.sqrt(d2);
+      }
+    }
+    for(const e of edges){
+      const a = byId.get(e.source), b = byId.get(e.target);
+      let dx = b.x - a.x, dy = b.y - a.y, d = Math.sqrt(dx*dx + dy*dy) || 1;
+      let f = (d - 110) * 0.015;
+      a.vx += dx / d * f; a.vy += dy / d * f;
+      b.vx -= dx / d * f; b.vy -= dy / d * f;
+    }
+    for(const n of nodes){
+      if(dragNode === n) continue;
+      n.vx *= 0.85; n.vy *= 0.85;
+      n.x += Math.max(-12, Math.min(12, n.vx));
+      n.y += Math.max(-12, Math.min(12, n.vy));
+    }
+  }
+
+  function project(n){
+    if(gState.mode === "3d"){
+      const cy = Math.cos(gState.yaw), sy = Math.sin(gState.yaw);
+      const cp = Math.cos(gState.pitch), sp = Math.sin(gState.pitch);
+      const rx = n.x * cy - n.z * sy;
+      const rz1 = n.x * sy + n.z * cy;
+      const ry = n.y * cp - rz1 * sp;
+      const rz = n.y * sp + rz1 * cp;
+      const focal = 720;
+      const sc = (focal / Math.max(180, focal + rz)) * gState.zoom;
+      n.sx = W / 2 + rx * sc + gState.panX;
+      n.sy = H / 2 + ry * sc + gState.panY;
+      n.depth = rz;
+      n.sr = Math.max(5, (n.vuln ? 11 : 8) * sc);
+    } else {
+      n.sx = W / 2 + n.x * gState.zoom + gState.panX;
+      n.sy = H / 2 + n.y * gState.zoom + gState.panY;
+      n.depth = n.vuln ? -10 : 0;
+      n.sr = Math.max(5, (n.vuln ? 11 : 8) * Math.min(1.4, gState.zoom));
+    }
+  }
+
+  let dragging = false, dragNode = null, lastX = 0, lastY = 0;
+
+  function draw(){
+    stepForce();
+    ctx.clearRect(0, 0, W, H);
+    // Subtle 3D/2D grid backdrop
+    ctx.strokeStyle = "rgba(56,189,248,0.05)";
+    ctx.lineWidth = 1;
+    for(let gx=0; gx<W; gx+=48){ ctx.beginPath(); ctx.moveTo(gx,0); ctx.lineTo(gx,H); ctx.stroke(); }
+    for(let gy=0; gy<H; gy+=48){ ctx.beginPath(); ctx.moveTo(0,gy); ctx.lineTo(W,gy); ctx.stroke(); }
+
+    nodes.forEach(project);
+    const hl = new Set();
+    if(gState.selId){
+      hl.add(gState.selId);
+      edges.forEach(e => { if(e.source===gState.selId || e.target===gState.selId){ hl.add(e.source); hl.add(e.target); } });
+    }
+
+    // Draw directed curved edges
+    for(const e of edges){
+      const a = byId.get(e.source), b = byId.get(e.target);
+      const active = !gState.selId || (hl.has(a.id) && hl.has(b.id));
+      ctx.save();
+      ctx.globalAlpha = active ? (e.vuln ? 0.9 : 0.45) : 0.1;
+      ctx.strokeStyle = e.kind === "causal" ? "#F43F5E" : (e.vuln ? "#38BDF8" : "#475569");
+      ctx.lineWidth = e.vuln ? 2.0 : 1.1;
+      if(e.kind === "causal") ctx.setLineDash([6, 4]);
+      const mx = (a.sx + b.sx) / 2, my = (a.sy + b.sy) / 2 - 18;
+      ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.quadraticCurveTo(mx, my, b.sx, b.sy); ctx.stroke();
+      // Arrowhead near target
+      const ang = Math.atan2(b.sy - my, b.sx - mx);
+      const ax = b.sx - Math.cos(ang) * (b.sr + 3), ay = b.sy - Math.sin(ang) * (b.sr + 3);
+      ctx.setLineDash([]);
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(ax - Math.cos(ang - 0.4) * 7, ay - Math.sin(ang - 0.4) * 7);
+      ctx.lineTo(ax - Math.cos(ang + 0.4) * 7, ay - Math.sin(ang + 0.4) * 7);
+      ctx.closePath(); ctx.fill();
+      ctx.restore();
+    }
+
+    // Painter's algorithm Z-sort for crisp 3D overlap
+    const sorted = nodes.slice().sort((a,b) => b.depth - a.depth);
+    for(const n of sorted){
+      const c = COLORS[n.layer] || COLORS.service;
+      const active = !gState.selId || hl.has(n.id);
+      ctx.save();
+      ctx.globalAlpha = active ? 1.0 : 0.18;
+      if(n.vuln || n.pre_auth){
+        ctx.shadowColor = n.pre_auth ? "#EF4444" : c.st;
+        ctx.shadowBlur = n.id === gState.selId ? 22 : 12;
+      }
+      ctx.fillStyle = c.bg;
+      ctx.strokeStyle = n.id === gState.selId ? "#FFFFFF" : (n.pre_auth ? "#FB7185" : c.st);
+      ctx.lineWidth = n.id === gState.selId ? 3 : (n.vuln ? 2.2 : 1.3);
+      ctx.beginPath(); ctx.arc(n.sx, n.sy, n.sr, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.shadowBlur = 0;
+      if(active && (n.sr >= 7 || nodes.length <= 45 || n.vuln)){
+        ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, sans-serif";
+        ctx.fillStyle = n.vuln ? "#F8FAFC" : "#94A3B8";
+        ctx.textAlign = "center";
+        ctx.fillText(n.label.slice(0, 24), n.sx, n.sy + n.sr + 13);
+      }
+      ctx.restore();
+    }
+
+    if(gState.mode === "3d" && !dragging){ gState.yaw += 0.0018; }
+    gState.raf = requestAnimationFrame(draw);
+  }
+
+  function hitNode(mx, my){
+    for(let i=nodes.length-1; i>=0; i--){
+      const n = nodes[i], dx = mx - n.sx, dy = my - n.sy;
+      if(dx*dx + dy*dy <= (n.sr + 5)*(n.sr + 5)) return n;
+    }
+    return null;
+  }
+
+  cvs.onmousedown = e => {
+    const r = cvs.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+    const hit = hitNode(mx, my);
+    dragging = true; lastX = e.clientX; lastY = e.clientY;
+    if(hit){
+      gState.selId = hit.id;
+      updateInspector(hit);
+      if(gState.mode === "force") dragNode = hit;
+    } else {
+      dragNode = null;
+    }
+    cvs.style.cursor = "grabbing";
+  };
+  window.onmousemove = e => {
+    if(!dragging) return;
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    if(dragNode){
+      dragNode.x += dx / gState.zoom; dragNode.y += dy / gState.zoom;
+    } else if(gState.mode === "3d"){
+      gState.yaw += dx * 0.008;
+      gState.pitch = Math.max(-1.2, Math.min(1.2, gState.pitch + dy * 0.008));
+    } else {
+      gState.panX += dx; gState.panY += dy;
+    }
+  };
+  window.onmouseup = () => { dragging = false; dragNode = null; if(cvs) cvs.style.cursor = "grab"; };
+  cvs.onwheel = e => {
+    e.preventDefault();
+    gState.zoom = Math.max(0.35, Math.min(3.0, gState.zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+  };
+  draw();
+}
+
 function render(){
   const box = document.getElementById("content");
   const q = (document.getElementById("qSearch").value||"").toLowerCase();
@@ -365,6 +789,8 @@ function render(){
         ${renderFindingDetail(f)}
       </div>`;
     }).join("");
+  } else if(curTab==="graph"){
+    renderGlobalGraph(box);
   } else if(curTab==="chains"){
     if(!REPORT.attack_chains.length){ box.innerHTML='<div class="empty">本次扫描未串联出复合攻击链。</div>'; return; }
     box.innerHTML = REPORT.attack_chains.map(ch=>{
@@ -402,6 +828,7 @@ function render(){
   document.getElementById("hdrMeta").textContent = `扫描目标: ${REPORT.target} | 生成时间: ${REPORT.generated_at} | 语言分布: ${langs||"n/a"}`;
   document.getElementById("verPill").textContent = `Precisa v${REPORT.version} · 离线报告`;
   document.getElementById("cFnd").textContent = REPORT.findings.length;
+  document.getElementById("cGrp").textContent = (REPORT.global_graph && REPORT.global_graph.nodes) ? REPORT.global_graph.nodes.length : 0;
   document.getElementById("cChn").textContent = REPORT.attack_chains.length;
   document.getElementById("cRev").textContent = REPORT.needs_review.length;
   document.getElementById("cSrf").textContent = REPORT.attack_surface.length;

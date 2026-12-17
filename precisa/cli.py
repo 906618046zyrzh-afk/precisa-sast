@@ -209,17 +209,122 @@ def _parse_langs(lang_arg):
     return parts or None
 
 
-def cmd_scan(args):
+def _make_terminal_ui(enabled, target_label, scan_mode="full"):
+    """Build a crisp ANSI banner + 7-stage pipeline progress renderer on stderr."""
+    import re as _re
     import time as _time
-    t_start = _time.time()
+    from precisa import __version__
+
+    use_color = bool(enabled and hasattr(sys.stderr, "isatty") and sys.stderr.isatty())
+    t0 = _time.time()
+    state = {"stage": 0}
+    _frac_re = _re.compile(r"(\d+)\s*/\s*(\d+)")
+
+    def _c(code, txt):
+        return ("\033[%sm%s\033[0m" % (code, txt)) if use_color else txt
+
+    def _bar(cur, tot, width=18):
+        if tot <= 0:
+            return ""
+        ratio = max(0.0, min(1.0, float(cur) / float(tot)))
+        filled = int(round(ratio * width))
+        return "[%s%s] %3d%%" % ("█" * filled, "░" * (width - filled), int(round(ratio * 100)))
+
+    def show_banner():
+        if not enabled:
+            return
+        art = (
+            "  ____  ____  _____ ____ ___ ____    _\n"
+            " |  _ \\|  _ \\| ____/ ___|_ _/ ___|  / \\\n"
+            " | |_) | |_) |  _|| |    | |\\___ \\ / _ \\\n"
+            " |  __/|  _ <| |__| |___ | | ___) / ___ \\\n"
+            " |_|   |_| \\_\\_____\\____|___|____/_/   \\_\\"
+        )
+        sys.stderr.write(_c("1;36", art) + "\n")
+        sys.stderr.write(_c("1;37", "  Precisa 精盾 SAST v%s" % __version__) + _c("90", " · 零误报多语言代码 & 移动端安全审计引擎") + "\n")
+        sys.stderr.write(_c("90", "  目标: %s  |  模式: %s" % (target_label, scan_mode.upper())) + "\n")
+        sys.stderr.write(_c("90", "─" * 64) + "\n")
+        sys.stderr.flush()
+
+    def _stage_meta(msg):
+        low = msg.lower()
+        if "discover" in low:
+            return 1, "资产发现与语言识别"
+        if "ast indexing" in low:
+            return 2, "语法树拆分与符号索引"
+        if "fixpoint" in low:
+            return 3, "跨文件调用链串联与函数摘要"
+        if "5-stage proof" in low:
+            return 4, "五阶段零误报污点漏洞挖掘"
+        if "attack surface" in low or "whitelist" in low:
+            return 5, "API 接口识别与前后台暴露面测绘"
+        if "biz-logic" in low or "auth/idor" in low:
+            return 6, "鉴权 / 越权 / 业务逻辑与移动端审计"
+        if "reconstructing" in low or "report" in low or "scan complete" in low:
+            return 7, "全局关联图谱构建与报告生成"
+        return 0, ""
+
+    def progress(msg):
+        if not enabled:
+            return
+        elapsed = _time.time() - t0
+        st_num, st_title = _stage_meta(msg)
+        if st_num and st_num != state["stage"]:
+            state["stage"] = st_num
+            hdr = _c("1;36", "[%d/7]" % st_num) + " " + _c("1;37", st_title)
+            sys.stderr.write("%s %s\n" % (hdr, _c("90", "(+%.1fs)" % elapsed)))
+        m = _frac_re.search(msg)
+        bar_txt = ""
+        if m and ("files" in msg or "endpoints" in msg or "iter" in msg):
+            bar_txt = " " + _c("36", _bar(int(m.group(1)), int(m.group(2))))
+        sys.stderr.write("      %s %s%s\n" % (_c("90", "▸"), msg, bar_txt))
+        sys.stderr.flush()
+
+    def show_summary(res, active_findings, out_path=None, fmt=None):
+        if not enabled:
+            return
+        elapsed = _time.time() - t0
+        sev = {"critical": 0, "high": 0, "medium": 0, "low": 0, "audit": 0}
+        pre_auth = 0
+        for f in active_findings:
+            s = getattr(f, "severity", "medium").lower()
+            sev[s] = sev.get(s, 0) + 1
+            ep = getattr(f, "entrypoint", None) or {}
+            if ep.get("exposure") == "pre_auth":
+                pre_auth += 1
+        n_files = res.get("files_scanned", 0)
+        n_apis = len(res.get("attack_surface") or [])
+        n_chains = len(res.get("attack_chains") or [])
+        n_sup = len(res.get("suppressed") or [])
+        n_rev = len(res.get("needs_review") or [])
+        sys.stderr.write(_c("90", "═" * 64) + "\n")
+        sys.stderr.write("  %s %s\n" % (_c("1;32", "✓ 审计完成"), _c("90", "(总耗时 %.2fs)" % elapsed)))
+        sys.stderr.write("  • 扫描文件: %s  |  识别 API: %s  |  零误报拦截: %s\n" % (
+            _c("1;36", str(n_files)), _c("1;36", str(n_apis)), _c("32", str(n_sup))
+        ))
+        f_col = "1;31" if (sev["critical"] + sev["high"]) else ("33" if active_findings else "1;32")
+        sys.stderr.write("  • 已证成漏洞: %s (严重: %d · 高危: %d · 中危: %d · 前台 Pre-Auth: %d)\n" % (
+            _c(f_col, str(len(active_findings))), sev["critical"], sev["high"], sev["medium"], pre_auth
+        ))
+        sys.stderr.write("  • 复合攻击链: %s  |  待复审池: %d\n" % (
+            _c("35" if n_chains else "90", str(n_chains)), n_rev
+        ))
+        if out_path:
+            sys.stderr.write("  • 报告已保存: %s (%s)\n" % (_c("1;36", os.path.abspath(out_path)), (fmt or "").upper()))
+        sys.stderr.write(_c("90", "═" * 64) + "\n")
+        sys.stderr.flush()
+
+    return show_banner, progress, show_summary
+
+
+def cmd_scan(args):
     custom = load_custom_rules(args.rules) if args.rules else None
     langs = _parse_langs(getattr(args, "lang", None))
     show_prog = bool(getattr(args, "progress", False)) or (not getattr(args, "quiet", False) and sys.stderr.isatty())
-
-    def _progress(msg):
-        if show_prog:
-            sys.stderr.write("[Precisa +%5.1fs] %s\n" % (_time.time() - t_start, msg))
-            sys.stderr.flush()
+    target_disp = getattr(args, "git_url", None) or getattr(args, "path", None) or "."
+    scan_mode_lbl = "incremental" if getattr(args, "baseline", None) else "full"
+    _show_banner, _progress, _show_summary = _make_terminal_ui(show_prog, target_disp, scan_mode=scan_mode_lbl)
+    _show_banner()
 
     analyzer = ProjectAnalyzer(audit=args.audit, custom_rules=custom, languages=langs, progress_cb=_progress if show_prog else None)
 
@@ -373,13 +478,9 @@ def cmd_scan(args):
                 os.makedirs(d, exist_ok=True)
             with open(args.out, "w", encoding="utf-8") as f:
                 f.write(out_str + "\n")
-            _progress("Scan complete: %d finding(s), %d chain(s) -> Report saved to %s (%s)" % (
-                len(active_findings), len(res.get("attack_chains", [])), os.path.abspath(args.out), fmt.upper()
-            ))
+            _show_summary(res, active_findings, out_path=args.out, fmt=fmt)
         else:
-            _progress("Scan complete: %d finding(s), %d chain(s)" % (
-                len(active_findings), len(res.get("attack_chains", []))
-            ))
+            _show_summary(res, active_findings)
             print(out_str)
 
         if getattr(args, "exit_zero", False):
